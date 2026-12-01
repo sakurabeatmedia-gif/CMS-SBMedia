@@ -1,0 +1,24 @@
+# Daftar abaikan Git — CMS SB Media
+
+# Dependensi
+node_modules/
+package-lock.json
+
+# File environment / secrets — JANGAN PERNAH di-commit
+.env
+.env.*
+!.env.example
+
+# Log
+*.log
+logs/
+
+# File sistem operasi
+.DS_Store
+Thumbs.db
+
+# Supabase CLI — file sementara lokal
+supabase/.temp/
+
+# Catatan internal agen — tidak ikut deploy
+hidden_files/
