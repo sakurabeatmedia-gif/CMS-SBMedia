@@ -1566,6 +1566,32 @@ async function handle(req: Request): Promise<Response> {
       return json(req, 200, { ok: true, activity });
     }
 
+    // ----- GET /admin-export — ekspor 4 tabel CMS yang tidak punya rute API -----
+    // Dipakai SATU KALI untuk migrasi ke ForgeBase (Des 2026): cms_admins,
+    // cms_banners, cms_events, cms_sessions. Keempatnya hanya bisa dibaca
+    // lewat service_role (RLS menutup akses anon) dan Edge Function ini
+    // satu-satunya yang memegang key itu. Rute read-only, butuh admin
+    // (requireAdmin di atas), tanpa audit (sama seperti /activity).
+    // cms_sessions hanya berisi token_hash SHA-256 (token mentah tidak
+    // pernah disimpan di DB), jadi aman diekspor apa adanya.
+    if (method === "GET" && parts.length === 1 && parts[0] === "admin-export") {
+      const tables = ["cms_admins", "cms_banners", "cms_events", "cms_sessions"] as const;
+      const out: Record<string, unknown> = {};
+      const counts: Record<string, number> = {};
+      for (const t of tables) {
+        const { status, data } = await cmsTableFetch(
+          `${t}?select=*&order=created_at.desc&limit=1000`,
+          "GET",
+        );
+        if (status >= 400 || !Array.isArray(data)) {
+          return err(req, 502, `Gagal membaca tabel ${t}.`);
+        }
+        out[t] = data;
+        counts[t] = data.length;
+      }
+      return json(req, 200, { ok: true, counts, tables: out });
+    }
+
     // ----- Banner & Event (tabel SITUS: site_banners / site_events di proyek Nara) -----
     // Dulu rute ini membaca tabel CMS sendiri (cms_banners/cms_events)
     // yang kosong — makanya panel menampilkan "Belum ada banner/event"
