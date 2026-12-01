@@ -1180,6 +1180,8 @@ function renderActivityText(
       return `Membuka penangguhan bab ${chNo} ${q(d.title)} (novel ${qt(d.novel_title)})`;
     case "contract.approved":
       return "Menyetujui kontrak";
+    case "contract.grant":
+      return `Memberi kontrak ke penulis ${q(d.display_name || d.username)} (novel ${qt(d.novel_title)})`;
     case "contract.rejected":
       return "Menolak kontrak";
     case "chat.delete":
@@ -3651,6 +3653,149 @@ async function handle(req: Request): Promise<Response> {
         detail: { status },
       });
       return json(req, 200, { ok: true, contract: data });
+    }
+
+    // ----- POST /sites/:slug/authors/:id/contract — Beri Kontrak langsung -----
+    // UJI COBA: admin memberi kontrak ke penulis mana pun TANPA
+    // pengajuan dan TANPA syarat situs (1.000 pembaca / 5.000 kata),
+    // supaya semua fitur (lencana Penulis Kontrak, halaman
+    // Penghasilan, rantai royalti) bisa diuji end-to-end.
+    // Kontrak di sistem ini TERIKAT ke satu novel (kolom
+    // contract_applications.novel_id NOT NULL) — jadi admin memilih
+    // satu novel milik penulis itu; penulis tanpa novel tidak bisa
+    // dikontrak. Bila novel sudah punya pengajuan pending, pengajuan
+    // itu langsung disetujui; bila sudah approved, tidak dibuat lagi.
+    // Body: { novel_id (uuid, wajib), note? }.
+    if (
+      method === "POST" && parts.length === 5 && parts[0] === "sites" &&
+      parts[2] === "authors" && parts[4] === "contract"
+    ) {
+      const slug = parts[1];
+      const authorId = parts[3];
+      const body = await readJsonBody(req);
+      const novelId = String(body.novel_id ?? "").trim();
+      if (!novelId) return err(req, 400, "novel_id wajib diisi.");
+      const note = String(
+        body.note ?? "Diberi admin lewat Beri Kontrak (uji coba).",
+      );
+      // (a) Penulis harus ada.
+      const authChk = await proxyToSite(
+        slug,
+        "authors",
+        `select=id,username,display_name&id=eq.${encodeURIComponent(authorId)}`,
+        "GET",
+        null,
+      );
+      const authorRow = (Array.isArray(authChk.data) ? authChk.data[0] : null) as
+        | Record<string, unknown>
+        | null;
+      if (authChk.status >= 400 || !authorRow) {
+        return err(req, 404, "Penulis tidak ditemukan.");
+      }
+      // (b) Novel harus ada dan milik penulis ini.
+      const novChk = await proxyToSite(
+        slug,
+        "novels",
+        `select=id,title,author_id&id=eq.${encodeURIComponent(novelId)}`,
+        "GET",
+        null,
+      );
+      const novelRow = (Array.isArray(novChk.data) ? novChk.data[0] : null) as
+        | Record<string, unknown>
+        | null;
+      if (novChk.status >= 400 || !novelRow) {
+        return err(req, 404, "Novel tidak ditemukan.");
+      }
+      if (String(novelRow.author_id ?? "") !== authorId) {
+        return err(req, 400, "Novel bukan milik penulis ini.");
+      }
+      // (c) Pengajuan aktif yang sudah ada untuk novel ini?
+      const exist = await proxyToSite(
+        slug,
+        "contract_applications",
+        `select=id,status&novel_id=eq.${encodeURIComponent(novelId)}&status=in.(pending,approved)`,
+        "GET",
+        null,
+      );
+      if (exist.status >= 400) {
+        const msg = JSON.stringify(exist.data ?? "");
+        if (/contract_applications|column.*does not exist|PGRST204|42P01/i.test(msg)) {
+          return err(
+            req,
+            501,
+            "Fitur kontrak belum tersedia di situs ini (tabel contract_applications belum ada — jalankan migrasi kontrak Nara).",
+          );
+        }
+        return json(req, 502, {
+          ok: false,
+          error: "Gagal memeriksa kontrak yang sudah ada.",
+          data: exist.data,
+        });
+      }
+      const active = (Array.isArray(exist.data) ? exist.data[0] : null) as
+        | Record<string, unknown>
+        | null;
+      const reviewedAt = new Date().toISOString();
+      let application: unknown = active;
+      let outcome = "already";
+      if (active && String(active.status) === "pending") {
+        const upd = await proxyToSite(
+          slug,
+          "contract_applications",
+          `id=eq.${encodeURIComponent(String(active.id))}`,
+          "PATCH",
+          { status: "approved", reviewed_at: reviewedAt, review_note: note },
+        );
+        if (upd.status >= 400) {
+          return json(req, 502, {
+            ok: false,
+            error: "Gagal menyetujui pengajuan kontrak yang sudah ada.",
+            data: upd.data,
+          });
+        }
+        application = Array.isArray(upd.data) ? upd.data[0] : upd.data;
+        outcome = "approved_pending";
+      } else if (!active) {
+        const ins = await proxyToSite(
+          slug,
+          "contract_applications",
+          "",
+          "POST",
+          {
+            novel_id: novelId,
+            author_id: authorId,
+            status: "approved",
+            reviewed_at: reviewedAt,
+            review_note: note,
+          },
+        );
+        if (ins.status >= 400) {
+          return json(req, ins.status, {
+            ok: false,
+            error: "Gagal memberi kontrak.",
+            data: ins.data,
+          });
+        }
+        application = Array.isArray(ins.data) ? ins.data[0] : ins.data;
+        outcome = "granted";
+      }
+      await writeAudit({
+        admin_email: admin.email,
+        action: "contract.grant",
+        site_slug: slug,
+        target_type: "contract_application",
+        target_id: (application as Record<string, unknown>)?.id != null
+          ? String((application as Record<string, unknown>).id)
+          : null,
+        detail: {
+          username: String(authorRow.username ?? ""),
+          display_name: String(authorRow.display_name ?? authorRow.username ?? ""),
+          novel_id: novelId,
+          novel_title: String(novelRow.title ?? ""),
+          note,
+        },
+      });
+      return json(req, 200, { ok: true, contract: outcome, application });
     }
 
     // ----- POST /chat/:id/delete -----

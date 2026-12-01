@@ -344,6 +344,11 @@ async function api(path, options) {
     if (path.startsWith('/authors/') && path.endsWith('/name-cover')) {
       return call('/sites/' + slug + path, { method: 'POST', body: opts.body || {} });
     }
+    /* Beri Kontrak langsung (uji coba) — tanpa pengajuan dan tanpa
+       syarat 1.000 pembaca / 5.000 kata. Body { novel_id, note? }. */
+    if (path.startsWith('/authors/') && path.endsWith('/contract')) {
+      return call('/sites/' + slug + path, { method: 'POST', body: opts.body || {} });
+    }
     /* Tangguhkan/pulihkan novel atau satu bab. Bila Edge menjawab 501
        (migrasi Nara belum dijalankan), call() melempar pesan error
        dari server — tampilkan apa adanya, jangan klaim berhasil. */
@@ -1200,6 +1205,7 @@ async function renderNovelDetail(id) {
     (novel.premium
       ? '<button class="btn" id="btnUnpremiumNovel" type="button">Jadikan Gratis</button> '
       : '<button class="btn" id="btnPremiumNovel" type="button">Jadikan Premium</button> ') +
+    '<button class="btn" id="btnGrantContractNovel" type="button">Beri Kontrak</button> ' +
     '<button class="btn btn-danger" id="btnDeleteNovel" type="button">Hapus Novel</button></p>' +
     '<div class="card"><dl class="kv">' +
     '<dt>Penulis</dt><dd>' + escHtml(novel.author) + '</dd>' +
@@ -1244,6 +1250,8 @@ async function renderNovelDetail(id) {
   if (premiumBtn) premiumBtn.addEventListener('click', () => showNovelPremiumForm(novel));
   const unpremiumBtn = $('#btnUnpremiumNovel');
   if (unpremiumBtn) unpremiumBtn.addEventListener('click', () => showNovelUnpremiumConfirm(novel));
+  const grantContractBtn = $('#btnGrantContractNovel');
+  if (grantContractBtn) grantContractBtn.addEventListener('click', () => showGrantContractModal({ id: novel.author_id, name: novel.author, username: novel.author_username || '' }, novel.id));
   const bulkBtn = $('#btnBulkPrice');
   if (bulkBtn) bulkBtn.addEventListener('click', async () => {
     const price = Number(($('#bulkPrice') || {}).value);
@@ -1649,6 +1657,7 @@ async function renderAuthors() {
         ? '<button class="btn btn-small btn-success" type="button" data-unblock-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Buka Blokir</button> '
         : '<button class="btn btn-small btn-danger" type="button" data-block-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Blokir</button> ') +
       '<button class="btn btn-small" type="button" data-vip-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '" data-author-vip="' + escHtml(a.vip_level || '') + '" data-author-cover="' + escHtml(a.name_cover || '') + '">Beri VIP</button> ' +
+      '<button class="btn btn-small" type="button" data-contract-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Beri Kontrak</button> ' +
       '<button class="btn btn-small btn-danger" type="button" data-del-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Hapus</button></td></tr>';
     }).join('') +
     '</tbody></table></div></div>' +
@@ -1663,6 +1672,7 @@ async function renderAuthors() {
   $$('[data-block-author]').forEach((b) => b.addEventListener('click', () => showAuthorBlockConfirm(b)));
   $$('[data-unblock-author]').forEach((b) => b.addEventListener('click', () => showAuthorUnblockConfirm(b)));
   $$('[data-vip-author]').forEach((b) => b.addEventListener('click', () => showAuthorVipModal(b)));
+  $$('[data-contract-author]').forEach((b) => b.addEventListener('click', () => showGrantContractModal({ id: b.dataset.contractAuthor, name: b.dataset.authorName, username: b.dataset.authorUsername })));
 }
 
 /* Konfirmasi hapus penulis — WAJIB untuk aksi destruktif. Novel
@@ -1816,6 +1826,68 @@ function showAuthorVipModal(btn) {
       renderAuthors();
     } catch (err) {
       toast('Gagal memberi VIP: ' + err.message, true);
+    }
+  });
+}
+
+/* Beri Kontrak langsung (UJI COBA) — admin memberi kontrak ke
+   penulis mana pun tanpa pengajuan dan tanpa syarat situs
+   (1.000 pembaca / 5.000 kata), supaya semua fitur (lencana Penulis
+   Kontrak, halaman Penghasilan, royalti) bisa diuji. Kontrak di
+   sistem ini terikat ke satu novel, jadi admin memilih satu novel
+   milik penulis itu; penulis tanpa novel tidak bisa dikontrak.
+   preselectedNovelId: novel yang sudah dipilih (dari halaman detail
+   novel). Untuk membatalkan kontrak yang diberikan, tolak lewat
+   halaman Tinjau Kontrak. */
+async function showGrantContractModal(author, preselectedNovelId) {
+  const label = (author.name || '') + (author.username ? ' (@' + author.username + ')' : '');
+  openModal('Beri Kontrak — ' + (author.name || author.username || author.id),
+    '<p class="muted">Memuat novel penulis…</p>');
+  let novels = [];
+  try {
+    const rows = await api('/novels');
+    novels = (Array.isArray(rows) ? rows : []).filter((n) => n.author_id === author.id);
+  } catch (err) {
+    openModal('Beri Kontrak — ' + (author.name || author.username || author.id),
+      '<p>Daftar novel gagal dimuat: ' + escHtml(err.message) + '</p>' +
+      '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="closeGrantContractFail">Tutup</button></div>');
+    $('#closeGrantContractFail').addEventListener('click', closeModal);
+    return;
+  }
+  if (!novels.length) {
+    openModal('Beri Kontrak — ' + (author.name || author.username || author.id),
+      '<p>Penulis ini <strong>belum punya novel</strong>. Kontrak di sistem ini terikat ke satu novel, jadi kontrak hanya bisa diberikan ke penulis yang sudah punya novel.</p>' +
+      '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="closeGrantContractEmpty">Tutup</button></div>');
+    $('#closeGrantContractEmpty').addEventListener('click', closeModal);
+    return;
+  }
+  openModal('Beri Kontrak — ' + (author.name || author.username || author.id),
+    '<form id="grantContractForm">' +
+    '<p>Beri kontrak langsung ke <strong>' + escHtml(label) + '</strong> tanpa pengajuan dan tanpa syarat 1.000 pembaca / 5.000 kata — <strong>khusus uji coba</strong> semua fitur (lencana Penulis Kontrak, halaman Penghasilan, royalti).</p>' +
+    '<div class="form-field"><label>Novel yang dikontrak<select name="novel_id" required>' +
+    novels.map((n) => '<option value="' + escHtml(n.id) + '"' + (preselectedNovelId === n.id ? ' selected' : '') + '>' + escHtml(n.title || '(tanpa judul)') + ' — ' + fmtNum(n.reads || 0) + ' dibaca</option>').join('') +
+    '</select></label></div>' +
+    '<div class="form-field"><label>Catatan (opsional)<input name="note" type="text" placeholder="cth. Kontrak uji coba"></label></div>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelGrantContract">Batal</button>' +
+    '<button type="submit" class="btn">Beri Kontrak</button></div></form>');
+  $('#cancelGrantContract').addEventListener('click', closeModal);
+  $('#grantContractForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const novelId = String(fd.get('novel_id') || '');
+    const note = String(fd.get('note') || '').trim();
+    const novel = novels.find((n) => n.id === novelId);
+    try {
+      const res = await api('/authors/' + author.id + '/contract', { method: 'POST', body: { novel_id: novelId, note: note || undefined } });
+      closeModal();
+      if (res.contract === 'already') {
+        toast('Penulis ini SUDAH punya kontrak untuk novel "' + (novel ? novel.title : novelId) + '" — tidak dibuat lagi.');
+      } else {
+        toast('Kontrak diberikan ke "' + (author.name || author.username || author.id) + '" untuk novel "' + (novel ? novel.title : novelId) + '".');
+      }
+      if (typeof renderAuthors === 'function') renderAuthors();
+    } catch (err) {
+      toast('Gagal memberi kontrak: ' + err.message, true);
     }
   });
 }
