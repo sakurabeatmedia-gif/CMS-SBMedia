@@ -2072,12 +2072,18 @@ function contractedAuthorCard(a) {
   const contracts = Array.isArray(a.contracts) ? a.contracts : [];
   const searchText = [name, a.username, a.email, shortId(a.author_id)]
     .concat(contracts.map((c) => c.novel_title || '')).join(' ');
+  /* Baris identitas: email HANYA ditampilkan bila ada — penulis bot
+     tidak punya email di tabel, dan menampilkan "-" di tengah baris
+     terlihat seperti kolom kosong yang rusak. */
+  const identParts = ['@' + escHtml(a.username || '-')];
+  if (a.email) identParts.push(escHtml(a.email));
+  identParts.push(escHtml(shortIdLabel(a.author_id)));
   return '<div class="card" data-contracted-row data-search="' + escHtml(searchText) + '">' +
     '<div class="list-row" style="display:flex;gap:12px;align-items:flex-start">' +
     avatarHtml(a, 48) +
     '<div style="flex:1;min-width:0">' +
     '<div style="font-weight:600;font-size:16px">' + escHtml(name) + ' ' + statusBadge('Penulis Nara') + (vip > 0 ? ' <span class="badge badge-blue">VIP ' + vip + '</span>' : '') + (a.is_banned ? ' ' + statusBadge('Diblokir') : '') + '</div>' +
-    '<div class="muted" style="font-size:13px">@' + escHtml(a.username || '-') + ' · ' + escHtml(a.email || '-') + ' · ' + escHtml(shortIdLabel(a.author_id)) + '</div>' +
+    '<div class="muted" style="font-size:13px">' + identParts.join(' · ') + '</div>' +
     '<div style="margin-top:8px">' + contracts.map((c) =>
       '<div style="font-size:13px">📖 <strong>' + escHtml(c.novel_title || '-') + '</strong> · dikontrak ' + escHtml(String(c.contracted_at || '').slice(0, 10) || '-') + ' · ' + fmtNum(c.novel_reads || 0) + ' dibaca' + (c.review_note ? ' · <span class="muted">' + escHtml(c.review_note) + '</span>' : '') + '</div>'
     ).join('') + '</div>' +
