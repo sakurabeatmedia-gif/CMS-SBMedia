@@ -58,6 +58,43 @@ function displayUserName(v) {
   return isUuid(s) ? '@' + s.slice(0, 8) + '…' : s;
 }
 
+/* ID pendek akun: 8 karakter pertama UUID id penulis (authors.id,
+   PK UUID; di tabel lain disebut author_id). Username dijamin unik
+   di DB (UNIQUE constraint), tapi nama tampilan bisa kembar — ID
+   pendek inilah yang membedakan dua akun bernama sama, walau tanpa
+   foto. Tampil sebagai "ID 9be4e8ac". */
+function shortId(v) {
+  const s = String(v == null ? '' : v).trim();
+  return s ? s.slice(0, 8) : '';
+}
+function shortIdLabel(v) {
+  const s = shortId(v);
+  return s ? 'ID ' + s : '';
+}
+
+/* Foto profil asli penulis (Nara: authors.avatar_url, migrasi
+   2026-11-29-profile-photos.sql). Nilainya URL absolut https
+   (upload-cover / foto Google); pola validasi sama dengan
+   safeImgUrl di Nara. Inisial HANYA fallback bila akun itu memang
+   tidak punya foto / URL-nya mati — bukan pengganti foto. */
+function safeAvatarUrl(u) {
+  const s = String(u || '').trim();
+  return /^https?:\/\/[^\s"'<>]+$/i.test(s) ? s : '';
+}
+function authorInitials(a) {
+  const s = String((a && (a.name || a.display_name || a.username)) || '?').trim();
+  return (s.charAt(0) || '?').toUpperCase();
+}
+function avatarHtml(a, size) {
+  const px = Number(size) || 40;
+  const ini = escHtml(authorInitials(a));
+  const url = safeAvatarUrl(a && a.avatar_url);
+  if (!url) {
+    return '<span class="avatar-fallback" style="width:' + px + 'px;height:' + px + 'px;font-size:' + Math.round(px * 0.45) + 'px">' + ini + '</span>';
+  }
+  return '<img class="avatar-img" src="' + escHtml(url) + '" alt="" width="' + px + '" height="' + px + '" loading="lazy" data-initials="' + ini + '">';
+}
+
 let toastTimer = null;
 function toast(msg, isError) {
   const el = $('#toast');
@@ -91,6 +128,22 @@ document.addEventListener('click', (e) => {
   if (key) sessionStorage.setItem('cms_notice_closed_' + key, '1');
   box.remove();
 });
+
+/* Foto profil yang gagal dimuat (URL mati) diganti inisial —
+   error <img> tidak bubble, jadi listener dipasang di fase
+   capture. Hanya untuk <img class="avatar-img">. */
+document.addEventListener('error', (e) => {
+  const img = e.target;
+  if (!img || img.tagName !== 'IMG' || !img.classList.contains('avatar-img')) return;
+  const span = document.createElement('span');
+  span.className = 'avatar-fallback';
+  const px = Number(img.getAttribute('width')) || 40;
+  span.style.width = px + 'px';
+  span.style.height = px + 'px';
+  span.style.fontSize = Math.round(px * 0.45) + 'px';
+  span.textContent = img.getAttribute('data-initials') || '?';
+  img.replaceWith(span);
+}, true);
 
 /* ============================================================
    SESI ADMIN
@@ -216,6 +269,11 @@ async function api(path, options) {
       return (dataOf(r, 'reports') || []).map(normReport);
     }
     if (path === '/transactions') return (await table('coin_transactions', 'select=*&order=created_at.desc&limit=100')).map(normTx);
+    /* Dompet koin/diamond per penulis — dipakai kartu konfirmasi
+       Beri Koin (saldo saat ini). Butuh 'coin_wallets' di
+       TABLE_WHITELIST Edge; bila Edge belum diperbarui, call()
+       melempar dan pemanggil menampilkan saldo '-' secara jujur. */
+    if (path === '/wallets') return table('coin_wallets', 'select=author_id,balance,diamond_balance');
     if (path === '/royalties') return table('author_royalties', 'select=*&order=created_at.desc&limit=100');
     if (path === '/activity') {
       const r = await call('/sites/' + slug + '/activity');
@@ -341,6 +399,10 @@ function normAuthor(a) {
   return Object.assign({}, a, {
     name: a.display_name || a.name || a.username || '',
     username: a.username || '',
+    email: a.email || '',
+    /* Foto profil asli (Nara: authors.avatar_url) — dipakai
+       pemilih penerima Beri Koin + kolom Nama halaman Penulis. */
+    avatar_url: a.avatar_url || '',
     novels: a.novel_count != null ? a.novel_count : (a.novels || 0),
     reads: a.total_reads != null ? a.total_reads : (a.reads || 0),
     label: a.label || 'Penulis Lepas',
@@ -1362,7 +1424,8 @@ async function renderAuthors() {
       const stats = authorNovelStats(a, novels);
       const novelCount = a.novels > 0 ? a.novels : stats.novels;
       const totalReads = a.reads > 0 ? a.reads : stats.reads;
-      return '<tr><td><strong>' + escHtml(a.name) + '</strong>' +
+      return '<tr><td><span class="author-cell">' + avatarHtml(a, 32) + '<span class="author-name-id"><strong>' + escHtml(a.name) + '</strong>' +
+      (shortId(a.id) ? '<small class="short-id">' + escHtml(shortIdLabel(a.id)) + '</small>' : '') + '</span></span>' +
       (a.is_banned ? ' <span class="badge badge-red">Diblokir</span>' : '') + '</td><td>@' + escHtml(a.username) + '</td>' +
       '<td class="num">' + novelCount + '</td><td class="num">' + fmtNum(totalReads) + '</td>' +
       '<td>' + statusBadge(a.label) + '</td>' +
@@ -1684,26 +1747,85 @@ async function renderCoins() {
 
   /* ---- Form "Beri Koin" ---- */
   const grantAuthors = authors.filter((a) => a.id != null);
-  const grantLabel = (a) => (a.name || '') + (a.username ? ' @' + a.username : '') || displayUserName(a.id);
+  /* Dompet per penulis (saldo saat ini untuk kartu konfirmasi).
+     wallets = null bila Edge belum mengizinkan tabel coin_wallets
+     (butuh redeploy Edge terbaru) — saldo tampil '-' secara jujur,
+     pemberian tetap jalan. */
+  let wallets = null;
+  try {
+    const wrows = await api('/wallets');
+    wallets = {};
+    (Array.isArray(wrows) ? wrows : []).forEach((w) => {
+      if (w && w.author_id != null) wallets[String(w.author_id)] = w;
+    });
+  } catch (e) { wallets = null; }
+  const walletOf = (authorId) => (wallets ? wallets[String(authorId)] || null : null);
   const grantOptions = (q) => {
     const query = String(q || '').toLowerCase();
     return grantAuthors.filter((a) => {
       if (!query) return true;
-      const hay = [a.display_name, a.name, a.username, a.email].filter(Boolean).join(' ').toLowerCase();
+      /* ID juga bisa diketik untuk mencari (a.id = UUID penulis):
+         berguna bila ada dua akun bernama sama. */
+      const hay = [a.display_name, a.name, a.username, a.email, a.id].filter(Boolean).join(' ').toLowerCase();
       return hay.includes(query);
+    });
+  };
+  /* Kartu konfirmasi sebelum POST: foto BESAR + nama + username +
+     saldo saat ini, supaya admin memeriksa sekali lagi bahwa itu
+     orang yang benar. POST hanya terjadi dari tombol konfirmasi
+     di modal ini — submit form hanya membuka modal. */
+  const showGrantConfirm = (g) => {
+    const a = g.author || {};
+    const w = walletOf(g.authorId);
+    const balanceLine = w
+      ? fmtNum(Number(w.balance) || 0) + ' koin · ' + fmtNum(Number(w.diamond_balance) || 0) + ' diamond'
+      : 'Belum bisa dimuat (Edge perlu redeploy terbaru)';
+    openModal('Konfirmasi Beri Koin',
+      '<div class="grant-confirm">' + avatarHtml(a, 72) +
+      '<div><strong style="font-size:17px">' + escHtml(a.name || g.authorId) + '</strong><br>' +
+      '<span class="muted">' + (a.username ? '@' + escHtml(a.username) : '') + (a.email ? ' · ' + escHtml(a.email) : '') + (g.authorId ? ' · ' + escHtml(shortIdLabel(g.authorId)) : '') + '</span></div></div>' +
+      '<p>Saldo saat ini: <strong>' + escHtml(balanceLine) + '</strong></p>' +
+      '<p>Akan diberikan: <strong>' + fmtNum(g.amount) + ' ' + escHtml(g.currency) + '</strong></p>' +
+      '<p>Alasan: <strong>' + escHtml(g.reason) + '</strong></p>' +
+      '<p class="muted">Pastikan foto, nama, ID, dan saldo di atas adalah orang yang benar. Pemberian tercatat di riwayat transaksi dan audit.</p>' +
+      '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelGrantConfirm">Batal / Ganti penerima</button>' +
+      '<button type="button" class="btn" id="confirmGrant">Ya, Beri Koin</button></div>');
+    $('#cancelGrantConfirm').addEventListener('click', closeModal);
+    $('#confirmGrant').addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Mengirim...';
+      try {
+        const res = await api('/coins/grant', { method: 'POST', body: { author_id: g.authorId, amount: g.amount, reason: g.reason, currency: g.currency } });
+        const newBalance = g.currency === 'diamond' ? res.diamond_balance : res.balance;
+        lastGrantResult = {
+          author: authorName(g.authorId), amount: g.amount, currency: g.currency,
+          balanceKoin: res.balance != null ? Number(res.balance) : null,
+          balanceDiamond: res.diamond_balance != null ? Number(res.diamond_balance) : null,
+        };
+        closeModal();
+        toast('Berhasil memberi ' + fmtNum(g.amount) + ' ' + g.currency + ' ke ' + authorName(g.authorId) +
+          '. Saldo baru: ' + (newBalance != null ? fmtNum(newBalance) : '–') + ' ' + g.currency + '.');
+        renderCoins();
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = 'Ya, Beri Koin';
+        toast('Gagal memberi koin: ' + err.message, true);
+      }
     });
   };
   const grantCard = '<div class="card"><div class="card-head"><h2>Beri Koin</h2></div>' +
     '<p class="muted">Pemberian koin/diamond gratis oleh admin, mis. untuk akun uji coba — ' +
-    'tanpa top-up atau payment gateway. Tercatat di riwayat transaksi dan audit.</p>' +
+    'tanpa top-up atau payment gateway. Tercatat di riwayat transaksi dan audit. ' +
+    'Periksa foto profil penerima sebelum mengirim — banyak akun bisa punya nama yang sama.</p>' +
     (authorsError
       ? '<p class="empty">Daftar penulis gagal dimuat — pemberian koin tidak tersedia. Muat ulang halaman.</p>'
       : '<form id="grantForm">' +
         '<div class="form-field"><label>Cari penerima<input type="search" id="grantSearch" placeholder="Cari nama, @username, atau email..." aria-label="Cari penerima"></label></div>' +
-        '<div class="form-field"><label>Penerima<select name="author_id" id="grantAuthor" required>' +
-          grantOptions('').map((a) =>
-            '<option value="' + escHtml(a.id) + '">' + escHtml(grantLabel(a)) + '</option>').join('') +
-          '</select></label></div>' +
+        '<div class="form-field"><label>Penerima</label>' +
+        '<div id="grantSelected"></div>' +
+        '<div id="grantResults" class="grant-results" role="listbox" aria-label="Hasil pencarian penerima"></div></div>' +
+        '<input type="hidden" name="author_id" id="grantAuthorId">' +
         '<div class="form-grid">' +
         '<div class="form-field"><label>Jumlah<input name="amount" type="number" min="1" step="1" required placeholder="cth. 100"></label></div>' +
         '<div class="form-field"><label>Mata uang<select name="currency"><option value="koin" selected>Koin</option><option value="diamond">Diamond</option></select></label></div>' +
@@ -1715,7 +1837,7 @@ async function renderCoins() {
             (lastGrantResult.balanceKoin != null ? fmtNum(lastGrantResult.balanceKoin) + ' koin' : '–') +
             (lastGrantResult.balanceDiamond != null ? ' · ' + fmtNum(lastGrantResult.balanceDiamond) + ' diamond' : '') + '.</p>'
           : '') +
-        '<button type="submit" class="btn">Beri Koin</button></form>') +
+        '<button type="submit" class="btn">Periksa &amp; Beri Koin</button></form>') +
     '</div>';
 
   app.innerHTML = pageHead('Koin, Diamond & Royalti', 'Kurs: 1 koin = Rp100 · 3 diamond = 1 koin') +
@@ -1748,7 +1870,12 @@ async function renderCoins() {
       ? '<div class="table-wrap"><table><thead><tr><th>Tanggal</th><th>Pengguna</th><th>Jenis</th><th>Detail</th><th class="num">Jumlah</th></tr></thead><tbody>' +
         txs.map((t) => {
           const userLabel = displayUserName(t.user);
-          return '<tr><td>' + escHtml(t.date) + '</td><td>' + (userLabel === '-' ? '-' : '@' + escHtml(userLabel)) + '</td><td>' + escHtml(t.type) + '</td>' +
+          /* ID pendek hanya bila nama berhasil diurai: bila user
+             masih UUID mentah, displayUserName sudah menampilkan
+             '@' + 8 karakter pertama — jangan tampil ganda. */
+          const uid = (t.author_id && String(t.user) !== String(t.author_id)) ? shortIdLabel(t.author_id) : '';
+          return '<tr><td>' + escHtml(t.date) + '</td><td>' + (userLabel === '-' ? '-' : '@' + escHtml(userLabel)) +
+          (uid ? '<br><small class="muted short-id">' + escHtml(uid) + '</small>' : '') + '</td><td>' + escHtml(t.type) + '</td>' +
           '<td>' + escHtml(txDetail(t)) + '</td><td class="num">' + escHtml(t.amount) + '</td></tr>';
         }).join('') +
         '</tbody></table></div>'
@@ -1757,17 +1884,48 @@ async function renderCoins() {
   /* ---- Wiring form "Beri Koin" ---- */
   const grantForm = $('#grantForm');
   if (grantForm) {
-    const drawGrantOptions = () => {
-      const sel = $('#grantAuthor');
-      const prev = sel.value;
+    /* <select> tidak bisa menampilkan gambar — penerima dipilih
+       dari daftar hasil yang tiap barisnya membawa foto profil
+       asli + nama + username + email + saldo. */
+    let selectedGrantAuthorId = null;
+    const drawGrantResults = () => {
+      const box = $('#grantResults');
       const list = grantOptions($('#grantSearch').value || '');
-      sel.innerHTML = list.length ? list.map((a) =>
-        '<option value="' + escHtml(a.id) + '">' + escHtml(grantLabel(a)) + '</option>').join('')
-        : '<option value="">Tidak ada penulis yang cocok</option>';
-      if (prev && list.some((a) => String(a.id) === prev)) sel.value = prev;
+      box.innerHTML = list.length ? list.slice(0, 100).map((a) => {
+        const w = walletOf(a.id);
+        const sel = String(a.id) === String(selectedGrantAuthorId);
+        return '<button type="button" class="grant-result' + (sel ? ' selected' : '') + '" data-author-id="' + escHtml(a.id) + '" role="option" aria-selected="' + sel + '">' +
+          avatarHtml(a, 40) +
+          '<span class="grant-result-meta"><strong>' + escHtml(a.name || '-') +
+          (a.is_banned ? ' <span class="badge badge-red">Diblokir</span>' : '') + '</strong>' +
+          '<small>' + (a.username ? '@' + escHtml(a.username) : '') + (a.email ? ' · ' + escHtml(a.email) : '') + '</small>' +
+          (shortId(a.id) ? '<small class="short-id">' + escHtml(shortIdLabel(a.id)) + '</small>' : '') +
+          (w ? '<small>Saldo: ' + fmtNum(Number(w.balance) || 0) + ' koin · ' + fmtNum(Number(w.diamond_balance) || 0) + ' diamond</small>' : '') +
+          '</span></button>';
+      }).join('') : '<p class="empty">Tidak ada penulis yang cocok.</p>';
+      /* Penerima terpilih tetap terlihat walau hasil disaring. */
+      const selBox = $('#grantSelected');
+      const selAuthor = grantAuthors.find((a) => String(a.id) === String(selectedGrantAuthorId));
+      selBox.innerHTML = selAuthor
+        ? '<div class="grant-selected">' + avatarHtml(selAuthor, 40) +
+          '<span class="grant-result-meta"><strong>Penerima: ' + escHtml(selAuthor.name || '-') + '</strong>' +
+          '<small>' + (selAuthor.username ? '@' + escHtml(selAuthor.username) : '') + (selAuthor.email ? ' · ' + escHtml(selAuthor.email) : '') + '</small>' +
+          (shortId(selAuthor.id) ? '<small class="short-id">' + escHtml(shortIdLabel(selAuthor.id)) + '</small>' : '') + '</span></div>'
+        : '<p class="muted">Belum ada penerima dipilih — ketik nama lalu klik salah satu hasil.</p>';
+      $('#grantAuthorId').value = selectedGrantAuthorId || '';
     };
-    $('#grantSearch').addEventListener('input', drawGrantOptions);
-    grantForm.addEventListener('submit', async (e) => {
+    $('#grantResults').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-author-id]');
+      if (!btn) return;
+      selectedGrantAuthorId = btn.getAttribute('data-author-id');
+      drawGrantResults();
+    });
+    $('#grantSearch').addEventListener('input', drawGrantResults);
+    drawGrantResults();
+    /* Submit form HANYA membuka kartu konfirmasi (validasi jumlah /
+       alasan / mata uang tetap seperti sebelumnya); POST grant
+       terjadi dari tombol "Ya, Beri Koin" di modal konfirmasi. */
+    grantForm.addEventListener('submit', (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
       const authorId = String(fd.get('author_id') || '');
@@ -1780,20 +1938,8 @@ async function renderCoins() {
         return;
       }
       if (reason.length < 3) { toast('Alasan minimal 3 karakter.', true); return; }
-      try {
-        const res = await api('/coins/grant', { method: 'POST', body: { author_id: authorId, amount, reason, currency } });
-        const newBalance = currency === 'diamond' ? res.diamond_balance : res.balance;
-        lastGrantResult = {
-          author: authorName(authorId), amount, currency,
-          balanceKoin: res.balance != null ? Number(res.balance) : null,
-          balanceDiamond: res.diamond_balance != null ? Number(res.diamond_balance) : null,
-        };
-        toast('Berhasil memberi ' + fmtNum(amount) + ' ' + currency + ' ke ' + authorName(authorId) +
-          '. Saldo baru: ' + (newBalance != null ? fmtNum(newBalance) : '–') + ' ' + currency + '.');
-        renderCoins();
-      } catch (err) {
-        toast('Gagal memberi koin: ' + err.message, true);
-      }
+      const author = grantAuthors.find((a) => String(a.id) === String(authorId));
+      showGrantConfirm({ author, authorId, amount, reason, currency });
     });
   }
 }
