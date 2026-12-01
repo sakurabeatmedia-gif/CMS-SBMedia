@@ -2250,8 +2250,8 @@ async function handle(req: Request): Promise<Response> {
     // Admin membuat novel jadi Premium TANPA permintaan/kontrak dari
     // penulis (dipakai juga untuk menguji rantai kontrak: buka bab
     // berbayar -> royalti 70% tercatat di author_royalties).
-    // Body: { premium (bool, wajib), price? (int 1-10, default 3,
-    // harga bab berbayar), prices? (harga PER BAB:
+    // Body: { premium (bool, wajib), price? (int >= 1, default 3,
+    // harga bab berbayar — TANPA batas atas), prices? (harga PER BAB:
     // [{chapter_number, coin_price}] atau {"6": 2} — menggantikan
     // harga seragam untuk bab yang disebut), grant_contract? (bool,
     // default true) }.
@@ -2284,8 +2284,8 @@ async function handle(req: Request): Promise<Response> {
       let price = 3;
       if (body.price !== undefined && body.price !== null) {
         price = Number(body.price);
-        if (!Number.isInteger(price) || price < 1 || price > 10) {
-          return err(req, 400, "price harus bilangan bulat 1-10 koin.");
+        if (!Number.isInteger(price) || price < 1) {
+          return err(req, 400, "price harus bilangan bulat >= 1 koin.");
         }
       }
       // Harga per bab (opsional): [{chapter_number, coin_price}] atau
@@ -2311,11 +2311,11 @@ async function handle(req: Request): Promise<Response> {
               "prices: chapter_number harus bilangan bulat >= 6.",
             );
           }
-          if (!Number.isInteger(p) || p < 0 || p > 10) {
+          if (!Number.isInteger(p) || p < 0) {
             return err(
               req,
               400,
-              "prices: coin_price harus bilangan bulat 0-10 koin.",
+              "prices: coin_price harus bilangan bulat >= 0 koin.",
             );
           }
           perChapter.push({ n, p });
@@ -2518,8 +2518,8 @@ async function handle(req: Request): Promise<Response> {
     }
 
     // ----- PATCH /sites/:slug/novels/:id/chapters/:chapterId — ubah harga satu bab -----
-    // Body: { coin_price (int 0-10, wajib) }. 0 = bab gratis walau novel
-    // Premium. Harga mengikuti aturan situs (1 koin = Rp100; diamond 3x).
+    // Body: { coin_price (int >= 0, wajib) }. 0 = bab gratis walau novel
+    // Premium. TANPA batas atas (perintah pemilik 2026-12-01). Harga mengikuti aturan situs (1 koin = Rp100; diamond 3x).
     if (
       method === "PATCH" && parts.length === 6 && parts[0] === "sites" &&
       parts[2] === "novels" && parts[4] === "chapters"
@@ -2531,9 +2531,9 @@ async function handle(req: Request): Promise<Response> {
       const coinPrice = Number(body.coin_price);
       if (
         body.coin_price === undefined ||
-        !Number.isInteger(coinPrice) || coinPrice < 0 || coinPrice > 10
+        !Number.isInteger(coinPrice) || coinPrice < 0
       ) {
-        return err(req, 400, "coin_price harus bilangan bulat 0-10 koin.");
+        return err(req, 400, "coin_price harus bilangan bulat >= 0 koin.");
       }
       const foundCh = await proxyToSite(
         slug,
@@ -2618,7 +2618,8 @@ async function handle(req: Request): Promise<Response> {
     }
 
     // ----- POST /sites/:slug/novels/:id/chapters/prices — samakan harga bab berbayar -----
-    // Body: { price (int 1-10, wajib), from_chapter? (int, default 6) }.
+    // Body: { price (int >= 1, wajib), from_chapter? (int, default 6) }.
+    // TANPA batas atas (perintah pemilik 2026-12-01).
     // Mengubah coin_price SEMUA bab dengan nomor >= from_chapter jadi
     // price (bab di bawah itu tidak disentuh — 1-5 tetap gratis).
     if (
@@ -2632,9 +2633,9 @@ async function handle(req: Request): Promise<Response> {
       const price = Number(body.price);
       if (
         body.price === undefined ||
-        !Number.isInteger(price) || price < 1 || price > 10
+        !Number.isInteger(price) || price < 1
       ) {
-        return err(req, 400, "price harus bilangan bulat 1-10 koin.");
+        return err(req, 400, "price harus bilangan bulat >= 1 koin.");
       }
       let fromChapter = 6;
       if (body.from_chapter !== undefined && body.from_chapter !== null) {
