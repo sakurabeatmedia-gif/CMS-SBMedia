@@ -122,7 +122,14 @@ function clearSession() { localStorage.removeItem(SESSION_KEY); }
      POST /contracts/:id/approve|reject
      POST /chat/:id/delete|mute
      PATCH/DELETE /sites/:slug/novels/:id  -> edit/hapus novel
+     GET  /sites/:slug/novels/:id/chapters -> daftar bab novel (tanpa isi)
+     GET  /sites/:slug/novels/:id/chapters/:chapterId -> satu bab (isi lengkap)
+     DELETE /sites/:slug/novels/:id/chapters/:chapterId -> hapus satu bab
+     POST /sites/:slug/novels/:id/suspend|unsuspend -> tangguhkan/pulihkan novel
+     POST /sites/:slug/novels/:id/chapters/:chapterId/suspend|unsuspend
+          -> tangguhkan/pulihkan satu bab
      DELETE /sites/:slug/authors/:id       -> hapus penulis
+     POST /sites/:slug/authors/:id/block|unblock -> blokir/buka blokir penulis
      POST /sites/:slug/coins/grant         -> beri koin/diamond gratis
      GET  /sites/:slug/table/author_royalties -> royalti penulis
      GET  /reports?site=    -> laporan situs
@@ -144,8 +151,10 @@ async function api(path, options) {
       },
       body: callOpts && callOpts.body ? JSON.stringify(callOpts.body) : undefined,
     });
-    if (!res.ok) throw new Error('API gagal: HTTP ' + res.status);
-    const body = await res.json();
+    /* Baca body dulu supaya pesan error jujur dari server (mis. 501
+       "migrasi belum dijalankan") ikut tampil, bukan cuma kode HTTP. */
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((body && (body.error || body.message)) || ('API gagal: HTTP ' + res.status));
     /* Respons boleh membawa warnings[] (mis. kolom situs berbeda dari
        yang diharapkan) — simpan untuk ditampilkan, jangan crash. */
     if (body && Array.isArray(body.warnings) && body.warnings.length) {
@@ -171,6 +180,20 @@ async function api(path, options) {
       return sites;
     }
     if (path === '/novels') return (await table('novels', 'select=*&order=created_at.desc')).map(normNovel);
+    /* Daftar bab / satu bab — HARUS dicek sebelum cabang /novels/ umum
+       di bawah (yang memakai tabel novels). */
+    if (path.startsWith('/novels/')) {
+      const parts = path.split('/').filter(Boolean);
+      if (parts[2] === 'chapters') {
+        const r = await call('/sites/' + slug + path);
+        if (parts.length === 4) {
+          const ch = dataOf(r, 'chapter');
+          return ch ? normChapter(ch) : null;
+        }
+        const rows = dataOf(r, 'chapters');
+        return (Array.isArray(rows) ? rows : []).map(normChapter);
+      }
+    }
     if (path.startsWith('/novels/')) {
       const rows = await table('novels', 'select=*&id=eq.' + encodeURIComponent(path.split('/')[2]) + '&limit=1');
       return rows.length ? normNovel(rows[0]) : null;
@@ -246,6 +269,15 @@ async function api(path, options) {
     if (path === '/coins/grant') {
       return call('/sites/' + slug + '/coins/grant', { method: 'POST', body: opts.body || {} });
     }
+    if (path.startsWith('/authors/') && (path.endsWith('/block') || path.endsWith('/unblock'))) {
+      return call('/sites/' + slug + path, { method: 'POST', body: opts.body || {} });
+    }
+    /* Tangguhkan/pulihkan novel atau satu bab. Bila Edge menjawab 501
+       (migrasi Nara belum dijalankan), call() melempar pesan error
+       dari server — tampilkan apa adanya, jangan klaim berhasil. */
+    if (path.startsWith('/novels/') && (path.endsWith('/suspend') || path.endsWith('/unsuspend'))) {
+      return call('/sites/' + slug + path, { method: 'POST', body: opts.body || {} });
+    }
   }
   if (method === 'PATCH') {
     if (path.startsWith('/novels/')) {
@@ -291,6 +323,19 @@ function normNovel(n) {
     rating: n.rating || 0,
   });
 }
+/* Bab novel (Nara): {id, novel_id, chapter_number, title, content,
+   coin_price, status, created_at}. coin_price dipakai apa adanya dari
+   DB — jangan dihitung ulang dari aturan lama (bab 1-10 gratis itu
+   salah; aturan asli: 5 bab pertama gratis, coin_price default 3). */
+function normChapter(c) {
+  if (!c) return c;
+  return Object.assign({}, c, {
+    title: c.title || '',
+    chapter_number: c.chapter_number != null ? c.chapter_number : null,
+    coin_price: c.coin_price != null ? c.coin_price : null,
+    status: c.status || '',
+  });
+}
 function normAuthor(a) {
   if (!a) return a;
   return Object.assign({}, a, {
@@ -304,6 +349,9 @@ function normAuthor(a) {
        Sistem VIP dibangun terpisah (chat Nara Novel) — jangan duplikasi. */
     vip_level: a.vip_level || a.vipLevel || '',
     vip_frame: a.vip_frame || a.vipFrame || '',
+    is_banned: !!a.is_banned,
+    banned_reason: a.banned_reason || '',
+    banned_at: a.banned_at || null,
   });
 }
 function normContract(c) {
@@ -354,17 +402,122 @@ function parseMuteHours(duration) {
 }
 
 /* Aktivitas: {id,site_slug,actor_email,action,entity,entity_id,
-   detail,created_at} -> bentuk tampil {id,text,time}. */
+   detail,created_at} -> bentuk tampil {id,text,time}.
+   - Utamakan `text` dari server bila ada (teks manusiawi).
+   - Bila tidak ada, rakit dari action/entity/detail — JANGAN pernah
+     memasukkan objek mentah ke dalam string (itu sumber
+     "[object Object]"), dan jangan tampilkan UUID mentah sebagai
+     teks utama (pakai displayUserName/isUuid). */
 function normActivity(a) {
   if (!a) return a;
-  if (a.text != null && a.time != null) return a;
-  const parts = [a.actor_email || a.actor || '', a.action || '', a.entity || '', a.entity_id || '', a.detail || '']
-    .filter((x) => String(x).trim() !== '');
-  return {
-    id: a.id,
-    text: parts.join(' ') || a.text || '',
-    time: a.created_at || a.time || '',
+  const time = a.created_at || a.time || '';
+  if (typeof a.text === 'string' && a.text.trim() !== '') {
+    return { id: a.id, text: a.text, time };
+  }
+  const actor = String(a.actor_email || a.actor || '').trim();
+  const action = String(a.action || '').trim();
+  const entity = String(a.entity || '').trim();
+  const detail = (a.detail && typeof a.detail === 'object' && !Array.isArray(a.detail)) ? a.detail : null;
+  const detailText = typeof a.detail === 'string' ? a.detail.trim() : '';
+  const strField = (...keys) => {
+    if (!detail) return '';
+    for (const k of keys) {
+      const v = detail[k];
+      if (v != null && String(v).trim() !== '') return String(v);
+    }
+    return '';
   };
+  const numField = (k) => {
+    if (!detail) return null;
+    const n = Number(detail[k]);
+    return Number.isFinite(n) ? n : null;
+  };
+  const title = strField('title', 'novel_title', 'novel', 'name');
+  const novelTitle = strField('novel_title');
+  const who = strField('username', 'author_name', 'user', 'user_name') ||
+    (detail && detail.author_id ? displayUserName(detail.author_id) : '') ||
+    (detail && detail.user_id ? displayUserName(detail.user_id) : '');
+  const reason = strField('reason', 'alasan');
+  const quoted = (s) => (s ? '"' + s + '"' : '');
+  const countParts = (spec) => {
+    const parts = [];
+    for (const pair of spec) {
+      const n = numField(pair[0]);
+      if (n != null) parts.push(fmtNum(n) + ' ' + pair[1]);
+    }
+    return parts;
+  };
+  const key = (action + ' ' + entity).toLowerCase();
+  const isChapter = /chapter/.test(key);
+  const isNovel = /novel/.test(key);
+  const isAuthor = /author|penulis/.test(key);
+  const isContract = /contract|kontrak/.test(key);
+  const isCoin = /coin|koin|grant/.test(key);
+  const isReport = /report|laporan/.test(key);
+  const isChat = /chat|message|pesan/.test(key);
+  const isBanner = /banner|event/.test(key);
+  const verb = /delete|hapus/.test(action) ? 'delete'
+    : /create|tambah|add/.test(action) ? 'create'
+    : /update|edit|ubah/.test(action) ? 'update'
+    : /unsuspend|pulih/.test(action) ? 'unsuspend'
+    : /suspend|tangguh/.test(action) ? 'suspend'
+    : /unblock|buka/.test(action) ? 'unblock'
+    : /block|blokir/.test(action) ? 'block'
+    : /approve|setuju/.test(action) ? 'approve'
+    : /reject|tolak/.test(action) ? 'reject'
+    : /resolve|selesai/.test(action) ? 'resolve'
+    : /mute|bisukan/.test(action) ? 'mute'
+    : /grant|beri/.test(action) ? 'grant' : '';
+  const actorPrefix = actor ? actor + ' ' : '';
+  const reasonPart = reason ? ' — alasan: ' + reason : '';
+  let text = '';
+  if (isChapter) {
+    const chNo = numField('chapter_number');
+    const ch = 'bab' + (chNo != null ? ' ' + chNo : '') + (title ? ' ' + quoted(title) : '');
+    const fromNovel = novelTitle ? ' dari novel ' + quoted(novelTitle) : '';
+    if (verb === 'delete') text = actorPrefix + 'Menghapus ' + ch + fromNovel;
+    else if (verb === 'suspend') text = actorPrefix + 'Menangguhkan ' + ch + fromNovel + reasonPart;
+    else if (verb === 'unsuspend') text = actorPrefix + 'Memulihkan ' + ch + fromNovel;
+    else if (verb === 'create') text = actorPrefix + 'Menambah ' + ch + fromNovel;
+    else if (verb === 'update') text = actorPrefix + 'Mengubah ' + ch + fromNovel;
+  } else if (isNovel) {
+    const counts = countParts([['chapters_deleted', 'bab'], ['comments_deleted', 'komentar'], ['reports_deleted', 'laporan'], ['bookmarks_deleted', 'bookmark'], ['reviews_deleted', 'ulasan']]);
+    if (verb === 'delete') text = actorPrefix + 'Menghapus novel ' + quoted(title) + (counts.length ? ' (' + counts.join(', ') + ' dihapus)' : '');
+    else if (verb === 'suspend') text = actorPrefix + 'Menangguhkan novel ' + quoted(title) + reasonPart;
+    else if (verb === 'unsuspend') text = actorPrefix + 'Memulihkan novel ' + quoted(title);
+    else if (verb === 'create') text = actorPrefix + 'Menambah novel ' + quoted(title);
+    else if (verb === 'update') text = actorPrefix + 'Mengubah novel ' + quoted(title);
+  } else if (isAuthor) {
+    if (verb === 'block') text = actorPrefix + 'Memblokir penulis ' + who + reasonPart;
+    else if (verb === 'unblock') text = actorPrefix + 'Membuka blokir penulis ' + who;
+    else if (verb === 'delete') text = actorPrefix + 'Menghapus penulis ' + who;
+  } else if (isContract) {
+    if (verb === 'approve') text = actorPrefix + 'Menyetujui kontrak novel ' + quoted(title) + (who ? ' (' + who + ')' : '');
+    else if (verb === 'reject') text = actorPrefix + 'Menolak kontrak novel ' + quoted(title) + reasonPart;
+  } else if (isCoin) {
+    const amount = numField('amount');
+    const currency = strField('currency') || 'koin';
+    if (verb === 'grant') text = actorPrefix + 'Memberi ' + (amount != null ? fmtNum(amount) + ' ' + currency : currency) + ' ke ' + who;
+  } else if (isReport) {
+    if (verb === 'resolve') text = actorPrefix + 'Menyelesaikan laporan ' + (title || '') + reasonPart;
+    else if (verb === 'reject') text = actorPrefix + 'Menolak laporan ' + (title || '') + reasonPart;
+  } else if (isChat) {
+    if (verb === 'delete') text = actorPrefix + 'Menghapus pesan chat ' + (who ? 'dari ' + who : '');
+    else if (verb === 'mute') text = actorPrefix + 'Membisukan ' + who + reasonPart;
+  } else if (isBanner) {
+    if (verb === 'delete') text = actorPrefix + 'Menghapus ' + (title ? quoted(title) : entity);
+    else if (verb === 'create') text = actorPrefix + 'Menambah ' + (title ? quoted(title) : entity);
+    else if (verb === 'update') text = actorPrefix + 'Mengubah ' + (title ? quoted(title) : entity);
+  }
+  if (!text) {
+    /* Bentuk tak dikenal: tampilkan action + entity + id yang sudah
+       disamarkan saja — jangan pernah String(objek), dan jangan
+       tampilkan UUID mentah sebagai teks utama. */
+    const idPart = a.entity_id != null && String(a.entity_id).trim() !== '' ? displayUserName(a.entity_id) : '';
+    const bits = [actor, action, entity, idPart, detailText].filter((x) => x && String(x).trim() !== '');
+    text = bits.join(' ') || 'Aktivitas';
+  }
+  return { id: a.id, text: text.trim(), time };
 }
 
 /* Banner/event: {id,title,description,image_url,link_url,
@@ -409,18 +562,39 @@ function bannerPayload(b) {
 /* Transaksi koin: kolom situs bisa beda-beda — petakan seperlunya dan
    tampilkan apa adanya; jangan crash bila kolom tidak ada.
    Pengaman bila Edge belum memetakan: author_id -> user,
-   source -> type/kind, ref_id -> detail. */
+   source -> type/kind. JANGAN pernah jadikan ref_id mentah sebagai
+   detail ('Ref: <uuid>') — UUID tidak boleh tampil; pemetaan
+   ref_id "<uuid>:<nomor>" ke "Judul Novel · Bab N" dilakukan di
+   renderCoins (daftar novel sudah dimuat di sana). */
 function normTx(t) {
   if (!t) return t;
   return Object.assign({}, t, {
     date: t.date || t.created_at || t.time || '',
     user: t.user || t.username || t.author_name || t.author_id || t.user_id || '',
     type: t.type || t.kind || t.source || t.category || '',
-    detail: t.detail || t.description || t.note || (t.ref_id ? 'Ref: ' + t.ref_id : '') || '',
+    detail: t.detail || t.description || t.note || '',
     amount: t.amount != null ? String(t.amount) : '',
     kind: t.kind || t.type || t.source || '',
     currency: t.currency || '',
   });
+}
+
+/* Label Indonesia untuk jenis transaksi, dari kolom source/kind/type.
+   Dipakai bila detail belum dipetakan Edge — jangan pernah
+   mengembalikan UUID mentah. */
+function txSourceLabel(t) {
+  const labels = {
+    checkin: 'Misi check-in', mission_checkin: 'Misi check-in',
+    mission_read: 'Misi baca', read: 'Misi baca',
+    referral: 'Referral', topup: 'Top-up', top_up: 'Top-up',
+    grant: 'Pemberian admin', admin_grant: 'Pemberian admin',
+    unlock: 'Buka bab', purchase: 'Pembelian', refund: 'Pengembalian',
+    royalty: 'Royalti', mission: 'Misi',
+  };
+  const src = String(t.source || t.kind || t.type || '').trim();
+  if (!src || isUuid(src)) return '–';
+  const key = src.toLowerCase().replace(/[\s-]+/g, '_');
+  return labels[key] || src;
 }
 
 /* ---------- Situs (hanya dari API) ---------- */
@@ -649,10 +823,24 @@ function statusBadge(status) {
   const map = {
     'Berlanjut': 'badge-green', 'Tamat': 'badge-blue', 'Hiatus': 'badge-amber',
     'pending': 'badge-amber', 'baru': 'badge-red', 'disetujui': 'badge-green',
-    'ditolak': 'badge-red', 'selesai': 'badge-green',
+    'ditolak': 'badge-red', 'selesai': 'badge-green', 'Diblokir': 'badge-red',
     'Penulis Nara': 'badge-blue', 'Penulis Lepas': 'badge-gray', 'Pembaca': 'badge-gray',
+    /* Status moderasi 'suspended' — amber, dibedakan dari 'ditolak'
+       (merah). Label tampil 'Ditangguhkan', bukan kode mentah. */
+    'suspended': 'badge-amber', 'Ditangguhkan': 'badge-amber',
+    /* Label Indonesia untuk status bab (lihat chapterStatusBadge). */
+    'Disetujui': 'badge-green', 'Menunggu': 'badge-amber', 'Ditolak': 'badge-red',
   };
-  return '<span class="badge ' + (map[status] || 'badge-gray') + '">' + escHtml(status) + '</span>';
+  const label = status === 'suspended' ? 'Ditangguhkan' : status;
+  return '<span class="badge ' + (map[status] || map[label] || 'badge-gray') + '">' + escHtml(label) + '</span>';
+}
+
+/* Lencana status bab: status DB (approved/pending/rejected/suspended)
+   dipetakan ke label Indonesia + warna badge. */
+function chapterStatusBadge(status) {
+  const labels = { approved: 'Disetujui', pending: 'Menunggu', rejected: 'Ditolak', suspended: 'Ditangguhkan' };
+  const label = labels[status] || status || '–';
+  return statusBadge(label);
 }
 
 /* ---------- Notice yang bisa ditutup ----------
@@ -793,7 +981,7 @@ async function renderNovels(param) {
     '<div class="toolbar"><input type="search" id="novelSearch" placeholder="Cari judul atau penulis..." aria-label="Cari novel">' +
     '<select id="novelFilter" aria-label="Filter status"><option value="">Semua status</option><option>Berlanjut</option><option>Tamat</option><option>Hiatus</option></select></div>' +
     '<div class="card"><div class="table-wrap"><table><thead><tr>' +
-    '<th>Judul</th><th>Penulis</th><th>Status</th><th class="num">Bab</th><th class="num">Dibaca</th><th>Premium</th>' +
+    '<th>Judul</th><th>Penulis</th><th>Status</th><th class="num">Bab</th><th class="num">Dibaca</th><th>Premium</th><th>Aksi</th>' +
     '</tr></thead><tbody id="novelRows"></tbody></table></div></div>';
 
   const draw = () => {
@@ -806,54 +994,120 @@ async function renderNovels(param) {
       '<tr class="row-click" data-novel="' + n.id + '"><td><strong>' + escHtml(n.title) + '</strong><br><small>' + escHtml(n.genre) + ' · ★ ' + n.rating + '</small></td>' +
       '<td>' + escHtml(n.author) + '</td><td>' + statusBadge(n.status) + '</td>' +
       '<td class="num">' + n.chapters + '</td><td class="num">' + fmtNum(n.reads) + '</td>' +
-      '<td>' + (n.premium ? '<span class="badge badge-amber">Premium</span>' : '<span class="badge badge-gray">Gratis</span>') + '</td></tr>'
-    ).join('') : '<tr><td colspan="6" class="empty">Tidak ada novel yang cocok.</td></tr>';
-    $$('#novelRows [data-novel]').forEach((tr) => tr.addEventListener('click', () => { location.hash = '#/novel/' + tr.dataset.novel; }));
+      '<td>' + (n.premium ? '<span class="badge badge-amber">Premium</span>' : '<span class="badge badge-gray">Gratis</span>') + '</td>' +
+      '<td>' + (n.status === 'suspended'
+        ? '<button class="btn btn-small btn-success" type="button" data-unsuspend-novel="' + escHtml(n.id) + '">Pulihkan</button>'
+        : '<button class="btn btn-small btn-danger" type="button" data-suspend-novel="' + escHtml(n.id) + '">Tangguhkan</button>') + '</td></tr>'
+    ).join('') : '<tr><td colspan="7" class="empty">Tidak ada novel yang cocok.</td></tr>';
+    /* Klik baris -> detail; klik tombol aksi (Tangguhkan/Pulihkan)
+       tidak boleh ikut menavigasi. */
+    $$('#novelRows [data-novel]').forEach((tr) => tr.addEventListener('click', (e) => {
+      if (e.target.closest('button')) return;
+      location.hash = '#/novel/' + tr.dataset.novel;
+    }));
+    $$('#novelRows [data-suspend-novel]').forEach((b) => b.addEventListener('click', () => {
+      const n = novels.find((x) => String(x.id) === b.dataset.suspendNovel);
+      if (n) showNovelSuspendConfirm(n, () => renderNovels());
+    }));
+    $$('#novelRows [data-unsuspend-novel]').forEach((b) => b.addEventListener('click', () => {
+      const n = novels.find((x) => String(x.id) === b.dataset.unsuspendNovel);
+      if (n) showNovelUnsuspendConfirm(n, () => renderNovels());
+    }));
   };
   $('#novelSearch').addEventListener('input', draw);
   $('#novelFilter').addEventListener('change', draw);
   draw();
 }
 
-/* Harga koin per bab: bab 1-10 gratis, bab 11+ 5 koin (premium) / 3 koin (gratis). */
-function chapterPrice(novel, ch) {
-  if (ch <= 10) return 0;
-  return novel.premium ? 5 : 3;
-}
-
 async function renderNovelDetail(id) {
   const app = $('#app');
   const novel = await api('/novels/' + id);
   if (!novel) { app.innerHTML = pageHead('Novel tidak ditemukan', '') + '<p class="empty">Novel dengan id tersebut tidak ada.</p><p><a href="#/novel">← Kembali ke daftar novel</a></p>'; return; }
-  const chapters = [];
-  for (let i = 1; i <= novel.chapters; i++) {
-    chapters.push({ n: i, price: chapterPrice(novel, i) });
+  /* Daftar bab NYATA dari Edge (GET /novels/:id/chapters). Bila
+     endpoint belum tersedia, tampilkan keadaan itu secara jujur —
+     jangan pernah lagi merakit daftar bab palsu dari angka. */
+  let chapters = null;
+  let chaptersError = '';
+  try {
+    chapters = await api('/novels/' + id + '/chapters');
+  } catch (err) {
+    chapters = null;
+    chaptersError = err.message;
   }
-  const latestChapters = chapters.slice(-12).reverse();
+  const list = (Array.isArray(chapters) ? chapters : []).slice()
+    .sort((a, b) => (a.chapter_number || 0) - (b.chapter_number || 0));
+  const totalBab = chapters === null ? novel.chapters : list.length;
+  const hasWordCount = list.some((c) => c.word_count != null);
+  const suspended = novel.status === 'suspended';
+  const chapterPriceLabel = (c) => {
+    if (c.coin_price == null) return '–';
+    if (Number(c.coin_price) === 0) return 'Gratis';
+    return fmtNum(Number(c.coin_price)) + ' koin';
+  };
 
   app.innerHTML = pageHead(novel.title, 'oleh ' + novel.author) +
     '<p><a href="#/novel">← Kembali ke daftar novel</a></p>' +
     '<p><button class="btn" id="btnEditNovel" type="button">Edit</button> ' +
+    (suspended
+      ? '<button class="btn btn-success" id="btnUnsuspendNovel" type="button">Pulihkan</button> '
+      : '<button class="btn btn-danger" id="btnSuspendNovel" type="button">Tangguhkan</button> ') +
     '<button class="btn btn-danger" id="btnDeleteNovel" type="button">Hapus Novel</button></p>' +
     '<div class="card"><dl class="kv">' +
     '<dt>Penulis</dt><dd>' + escHtml(novel.author) + '</dd>' +
     '<dt>Genre</dt><dd>' + escHtml(novel.genre) + '</dd>' +
     '<dt>Status</dt><dd>' + statusBadge(novel.status) + '</dd>' +
+    (suspended && novel.suspended_reason ? '<dt>Alasan penangguhan</dt><dd>' + escHtml(novel.suspended_reason) + '</dd>' : '') +
+    (suspended && novel.suspended_at ? '<dt>Ditangguhkan pada</dt><dd>' + escHtml(novel.suspended_at) + '</dd>' : '') +
     '<dt>Rating</dt><dd>★ ' + novel.rating + ' / 5</dd>' +
-    '<dt>Total bab</dt><dd>' + novel.chapters + ' bab</dd>' +
+    '<dt>Total bab</dt><dd>' + totalBab + ' bab</dd>' +
     '<dt>Total dibaca</dt><dd>' + fmtNum(novel.reads) + ' kali</dd>' +
-    '<dt>Premium</dt><dd>' + (novel.premium ? 'Ya — bab 11+ berbayar 5 koin/bab' : 'Tidak — bab 11+ berbayar 3 koin/bab') + '</dd>' +
-    '<dt>Harga koin</dt><dd>Bab 1–10 gratis · Bab 11+ ' + (novel.premium ? 5 : 3) + ' koin · 1 koin = Rp100</dd>' +
+    '<dt>Premium</dt><dd>' + (novel.premium ? 'Ya' : 'Tidak') + '</dd>' +
+    '<dt>Harga koin</dt><dd>Per bab, tercantum di daftar bab di bawah · 1 koin = Rp100</dd>' +
     '</dl></div>' +
-    '<div class="card"><div class="card-head"><h2>Daftar bab</h2><small>Menampilkan 12 bab terbaru dari ' + novel.chapters + ' bab</small></div>' +
-    '<div class="table-wrap"><table><thead><tr><th>Bab</th><th class="num">Harga</th></tr></thead><tbody>' +
-    latestChapters.map((c) =>
-      '<tr><td>Bab ' + c.n + '</td>' +
-      '<td class="num">' + (c.price === 0 ? 'Gratis' : c.price + ' koin') + '</td></tr>').join('') +
-    '</tbody></table></div></div>';
+    '<div class="card"><div class="card-head"><h2>Daftar bab</h2><small>' + totalBab + ' bab</small></div>' +
+    (chapters === null
+      ? '<p class="empty">Daftar bab gagal dimuat: ' + escHtml(chaptersError) + '</p>'
+      : (list.length === 0
+        ? '<p class="empty">Belum ada bab.</p>'
+        : '<div class="table-wrap"><table><thead><tr><th>Bab</th><th>Judul</th><th>Status</th><th class="num">Harga</th>' +
+          (hasWordCount ? '<th class="num">Jumlah kata</th>' : '') + '<th>Aksi</th></tr></thead><tbody>' +
+          list.map((c) =>
+            '<tr><td>Bab ' + (c.chapter_number != null ? c.chapter_number : '–') + '</td>' +
+            '<td><strong>' + escHtml(c.title || '(tanpa judul)') + '</strong>' +
+            (c.status === 'suspended' && c.suspended_reason ? '<br><small>Alasan: ' + escHtml(c.suspended_reason) + '</small>' : '') + '</td>' +
+            '<td>' + chapterStatusBadge(c.status) + '</td>' +
+            '<td class="num">' + chapterPriceLabel(c) + '</td>' +
+            (hasWordCount ? '<td class="num">' + (c.word_count != null ? fmtNum(Number(c.word_count)) : '–') + '</td>' : '') +
+            '<td><button class="btn btn-small" type="button" data-view-chapter="' + escHtml(c.id) + '">Lihat Isi</button> ' +
+            (c.status === 'suspended'
+              ? '<button class="btn btn-small btn-success" type="button" data-unsuspend-chapter="' + escHtml(c.id) + '">Pulihkan</button> '
+              : '<button class="btn btn-small btn-danger" type="button" data-suspend-chapter="' + escHtml(c.id) + '">Tangguhkan</button> ') +
+            '<button class="btn btn-small btn-danger" type="button" data-del-chapter="' + escHtml(c.id) + '">Hapus</button></td></tr>').join('') +
+          '</tbody></table></div>')) + '</div>';
 
   $('#btnEditNovel').addEventListener('click', () => showNovelEditForm(novel));
   $('#btnDeleteNovel').addEventListener('click', () => showNovelDeleteConfirm(novel));
+  const suspendBtn = $('#btnSuspendNovel');
+  if (suspendBtn) suspendBtn.addEventListener('click', () => showNovelSuspendConfirm(novel));
+  const unsuspendBtn = $('#btnUnsuspendNovel');
+  if (unsuspendBtn) unsuspendBtn.addEventListener('click', () => showNovelUnsuspendConfirm(novel));
+  const findChapter = (cid) => list.find((c) => String(c.id) === String(cid));
+  $$('[data-view-chapter]').forEach((b) => b.addEventListener('click', () => {
+    const c = findChapter(b.dataset.viewChapter);
+    if (c) showChapterContent(novel, c);
+  }));
+  $$('[data-suspend-chapter]').forEach((b) => b.addEventListener('click', () => {
+    const c = findChapter(b.dataset.suspendChapter);
+    if (c) showChapterSuspendConfirm(novel, c);
+  }));
+  $$('[data-unsuspend-chapter]').forEach((b) => b.addEventListener('click', () => {
+    const c = findChapter(b.dataset.unsuspendChapter);
+    if (c) showChapterUnsuspendConfirm(novel, c);
+  }));
+  $$('[data-del-chapter]').forEach((b) => b.addEventListener('click', () => {
+    const c = findChapter(b.dataset.delChapter);
+    if (c) showChapterDeleteConfirm(novel, c);
+  }));
 }
 
 /* Form edit novel: PATCH /novels/:id. Status moderasi memakai
@@ -907,10 +1161,15 @@ function showNovelEditForm(novel) {
 /* Konfirmasi hapus novel — WAJIB untuk aksi destruktif. Menyebut
    judul + semua yang ikut terhapus sebelum admin mengonfirmasi. */
 function showNovelDeleteConfirm(novel) {
+  const n = Number(novel.chapters) || 0;
+  const scopeLine = n > 0
+    ? 'Novel ini beserta <strong>SELURUH babnya (' + n + ' bab)</strong> akan dihapus.'
+    : 'Novel ini (tidak ada bab) akan dihapus.';
   openModal('Hapus Novel — ' + novel.title,
     '<form id="deleteNovelForm">' +
-    '<p>Yakin ingin menghapus novel <strong>' + escHtml(novel.title) + '</strong>?</p>' +
-    '<p>Yang ikut terhapus: semua bab, komentar, ulasan, bookmark, pengajuan kontrak, ' +
+    '<p>Yakin ingin menghapus novel <strong>' + escHtml(novel.title) + '</strong>' +
+    (n > 0 ? ' beserta <strong>SELURUH babnya (' + n + ' bab)</strong>' : ' (tidak ada bab)') + '?</p>' +
+    '<p>' + scopeLine + ' Yang ikut terhapus: semua bab, komentar, ulasan, bookmark, pengajuan kontrak, ' +
     'dan riwayat unlock/royalti terkait novel ini. Laporan terkait novel ini juga dihapus, ' +
     'dan draf terkait menjadi tanpa novel. Tindakan ini tidak bisa dibatalkan.</p>' +
     '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelDeleteNovel">Batal</button>' +
@@ -925,6 +1184,149 @@ function showNovelDeleteConfirm(novel) {
       location.hash = '#/novel';
     } catch (err) {
       toast('Gagal menghapus novel: ' + err.message, true);
+    }
+  });
+}
+
+/* Konfirmasi tangguhkan novel — alasan WAJIB (pola showAuthorBlockConfirm).
+   Novel tidak tampil publik sampai dipulihkan, tapi tidak terhapus dan
+   pemiliknya tetap bisa mengedit. onDone default: muat ulang detail novel. */
+function showNovelSuspendConfirm(novel, onDone) {
+  const done = typeof onDone === 'function' ? onDone : () => renderNovelDetail(novel.id);
+  openModal('Tangguhkan Novel — ' + novel.title,
+    '<form id="suspendNovelForm">' +
+    '<p>Yakin ingin menangguhkan novel <strong>' + escHtml(novel.title) + '</strong>?</p>' +
+    '<p>Novel tidak tampil publik sampai dipulihkan, tapi <strong>tidak terhapus</strong> dan pemiliknya tetap bisa mengedit.</p>' +
+    '<div class="form-field"><label>Alasan penangguhan<textarea name="reason" rows="3" required placeholder="cth. Melanggar Syarat Layanan: konten plagiat."></textarea></label></div>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelSuspendNovel">Batal</button>' +
+    '<button type="submit" class="btn btn-danger">Tangguhkan Novel</button></div></form>');
+  $('#cancelSuspendNovel').addEventListener('click', closeModal);
+  $('#suspendNovelForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const reason = String(new FormData(e.target).get('reason') || '').trim();
+    if (!reason) { toast('Alasan penangguhan wajib diisi.', true); return; }
+    try {
+      await api('/novels/' + novel.id + '/suspend', { method: 'POST', body: { reason } });
+      closeModal();
+      toast('Novel "' + novel.title + '" ditangguhkan.');
+      done();
+    } catch (err) {
+      toast('Gagal menangguhkan novel: ' + err.message, true);
+    }
+  });
+}
+
+/* Konfirmasi pulihkan novel — tanpa alasan (pola showAuthorUnblockConfirm). */
+function showNovelUnsuspendConfirm(novel, onDone) {
+  const done = typeof onDone === 'function' ? onDone : () => renderNovelDetail(novel.id);
+  openModal('Pulihkan Novel — ' + novel.title,
+    '<form id="unsuspendNovelForm">' +
+    '<p>Yakin ingin memulihkan novel <strong>' + escHtml(novel.title) + '</strong>?</p>' +
+    '<p>Novel kembali tampil publik sebagai approved.</p>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelUnsuspendNovel">Batal</button>' +
+    '<button type="submit" class="btn btn-success">Pulihkan Novel</button></div></form>');
+  $('#cancelUnsuspendNovel').addEventListener('click', closeModal);
+  $('#unsuspendNovelForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/novels/' + novel.id + '/unsuspend', { method: 'POST', body: {} });
+      closeModal();
+      toast('Novel "' + novel.title + '" dipulihkan.');
+      done();
+    } catch (err) {
+      toast('Gagal memulihkan novel: ' + err.message, true);
+    }
+  });
+}
+
+/* Modal isi bab lengkap (GET satu bab) — teks bisa di-scroll. */
+async function showChapterContent(novel, chapter) {
+  const label = 'Bab ' + (chapter.chapter_number != null ? chapter.chapter_number : '–') + ' — ' + (chapter.title || '');
+  openModal(label, '<p class="muted">Memuat isi bab…</p>');
+  try {
+    const full = await api('/novels/' + novel.id + '/chapters/' + chapter.id);
+    const c = full || chapter;
+    const price = c.coin_price == null ? '–' : (Number(c.coin_price) === 0 ? 'Gratis' : fmtNum(Number(c.coin_price)) + ' koin');
+    openModal('Bab ' + (c.chapter_number != null ? c.chapter_number : '–') + ' — ' + (c.title || ''),
+      '<div style="max-height:60vh;overflow:auto;white-space:pre-wrap">' + escHtml(c.content || 'Isi bab kosong.') + '</div>' +
+      '<p class="muted">Harga: ' + escHtml(price) + ' · Status: ' + escHtml(c.status || '–') + '</p>');
+  } catch (err) {
+    openModal(label, '<p>Isi bab gagal dimuat: ' + escHtml(err.message) + '</p>' +
+      '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="closeChapterContent">Tutup</button></div>');
+    $('#closeChapterContent').addEventListener('click', closeModal);
+  }
+}
+
+/* Konfirmasi tangguhkan satu bab — alasan WAJIB. */
+function showChapterSuspendConfirm(novel, chapter) {
+  const label = 'Bab ' + (chapter.chapter_number != null ? chapter.chapter_number : '–') + ' — ' + (chapter.title || '');
+  openModal('Tangguhkan Bab — ' + label,
+    '<form id="suspendChapterForm">' +
+    '<p>Yakin ingin menangguhkan <strong>' + escHtml(label) + '</strong> dari novel <strong>' + escHtml(novel.title) + '</strong>?</p>' +
+    '<p>Bab tidak tampil publik sampai dipulihkan, tapi isinya <strong>tidak terhapus</strong>. Novelnya tetap ada.</p>' +
+    '<div class="form-field"><label>Alasan penangguhan<textarea name="reason" rows="3" required placeholder="cth. Melanggar Syarat Layanan: konten plagiat."></textarea></label></div>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelSuspendChapter">Batal</button>' +
+    '<button type="submit" class="btn btn-danger">Tangguhkan Bab</button></div></form>');
+  $('#cancelSuspendChapter').addEventListener('click', closeModal);
+  $('#suspendChapterForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const reason = String(new FormData(e.target).get('reason') || '').trim();
+    if (!reason) { toast('Alasan penangguhan wajib diisi.', true); return; }
+    try {
+      await api('/novels/' + novel.id + '/chapters/' + chapter.id + '/suspend', { method: 'POST', body: { reason } });
+      closeModal();
+      toast(label + ' ditangguhkan.');
+      renderNovelDetail(novel.id);
+    } catch (err) {
+      toast('Gagal menangguhkan bab: ' + err.message, true);
+    }
+  });
+}
+
+/* Konfirmasi pulihkan satu bab — tanpa alasan. */
+function showChapterUnsuspendConfirm(novel, chapter) {
+  const label = 'Bab ' + (chapter.chapter_number != null ? chapter.chapter_number : '–') + ' — ' + (chapter.title || '');
+  openModal('Pulihkan Bab — ' + label,
+    '<form id="unsuspendChapterForm">' +
+    '<p>Yakin ingin memulihkan <strong>' + escHtml(label) + '</strong> dari novel <strong>' + escHtml(novel.title) + '</strong>?</p>' +
+    '<p>Bab kembali tampil publik sebagai approved.</p>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelUnsuspendChapter">Batal</button>' +
+    '<button type="submit" class="btn btn-success">Pulihkan Bab</button></div></form>');
+  $('#cancelUnsuspendChapter').addEventListener('click', closeModal);
+  $('#unsuspendChapterForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/novels/' + novel.id + '/chapters/' + chapter.id + '/unsuspend', { method: 'POST', body: {} });
+      closeModal();
+      toast(label + ' dipulihkan.');
+      renderNovelDetail(novel.id);
+    } catch (err) {
+      toast('Gagal memulihkan bab: ' + err.message, true);
+    }
+  });
+}
+
+/* Konfirmasi hapus satu bab — WAJIB untuk aksi destruktif. Menegaskan
+   HANYA bab itu yang terhapus; novelnya tetap ada. */
+function showChapterDeleteConfirm(novel, chapter) {
+  const label = 'Bab ' + (chapter.chapter_number != null ? chapter.chapter_number : '–') + ' — ' + (chapter.title || '');
+  openModal('Hapus Bab — ' + label,
+    '<form id="deleteChapterForm">' +
+    '<p>Yakin ingin menghapus <strong>' + escHtml(label) + '</strong> dari novel <strong>' + escHtml(novel.title) + '</strong>?</p>' +
+    '<p><strong>HANYA bab ini yang terhapus.</strong> Novelnya tetap ada beserta bab-bab lainnya. ' +
+    'Tindakan ini tidak bisa dibatalkan.</p>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelDeleteChapter">Batal</button>' +
+    '<button type="submit" class="btn btn-danger">Ya, Hapus Bab</button></div></form>');
+  $('#cancelDeleteChapter').addEventListener('click', closeModal);
+  $('#deleteChapterForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/novels/' + novel.id + '/chapters/' + chapter.id, { method: 'DELETE' });
+      closeModal();
+      toast(label + ' dihapus.');
+      renderNovelDetail(novel.id);
+    } catch (err) {
+      toast('Gagal menghapus bab: ' + err.message, true);
     }
   });
 }
@@ -960,14 +1362,18 @@ async function renderAuthors() {
       const stats = authorNovelStats(a, novels);
       const novelCount = a.novels > 0 ? a.novels : stats.novels;
       const totalReads = a.reads > 0 ? a.reads : stats.reads;
-      return '<tr><td><strong>' + escHtml(a.name) + '</strong></td><td>@' + escHtml(a.username) + '</td>' +
+      return '<tr><td><strong>' + escHtml(a.name) + '</strong>' +
+      (a.is_banned ? ' <span class="badge badge-red">Diblokir</span>' : '') + '</td><td>@' + escHtml(a.username) + '</td>' +
       '<td class="num">' + novelCount + '</td><td class="num">' + fmtNum(totalReads) + '</td>' +
       '<td>' + statusBadge(a.label) + '</td>' +
       '<td>' + (a.vip_level
         ? '<span class="badge badge-amber">VIP ' + escHtml(a.vip_level) + '</span>' + (a.vip_frame ? '<br><small>' + escHtml(a.vip_frame) + '</small>' : '')
         : '<span class="muted">—</span>') + '</td>' +
       '<td>' + escHtml(a.joined) + '</td>' +
-      '<td><button class="btn btn-small btn-danger" type="button" data-del-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Hapus</button></td></tr>';
+      '<td>' + (a.is_banned
+        ? '<button class="btn btn-small btn-success" type="button" data-unblock-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Buka Blokir</button> '
+        : '<button class="btn btn-small btn-danger" type="button" data-block-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Blokir</button> ') +
+      '<button class="btn btn-small btn-danger" type="button" data-del-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Hapus</button></td></tr>';
     }).join('') +
     '</tbody></table></div></div>' +
     notice('Label: <strong>Penulis Nara</strong> = penulis kontrak Nara Novel, ' +
@@ -975,12 +1381,14 @@ async function renderAuthors() {
     'Kolom VIP hanya menampilkan level/frame VIP penulis bila ada di data situs — sistem VIP dikelola terpisah, bukan dari sini.', 'penulis-label');
 
   $$('[data-del-author]').forEach((b) => b.addEventListener('click', () => showAuthorDeleteConfirm(b)));
+  $$('[data-block-author]').forEach((b) => b.addEventListener('click', () => showAuthorBlockConfirm(b)));
+  $$('[data-unblock-author]').forEach((b) => b.addEventListener('click', () => showAuthorUnblockConfirm(b)));
 }
 
 /* Konfirmasi hapus penulis — WAJIB untuk aksi destruktif. Novel
    mereka TETAP ADA (penulis jadi kosong); yang ikut terhapus hanya
-   data milik penulis itu. TIDAK ada tombol Blokir: authors tidak
-   punya kolom status/banned — blokir butuh keputusan migrasi. */
+   data milik penulis itu. Untuk blokir (tanpa hapus), pakai
+   showAuthorBlockConfirm di bawah — kolom authors.is_banned. */
 function showAuthorDeleteConfirm(btn) {
   const id = btn.dataset.delAuthor;
   const name = btn.dataset.authorName || '';
@@ -1004,6 +1412,60 @@ function showAuthorDeleteConfirm(btn) {
       renderAuthors();
     } catch (err) {
       toast('Gagal menghapus penulis: ' + err.message, true);
+    }
+  });
+}
+
+/* Konfirmasi blokir penulis — alasan WAJIB. Penulis yang diblokir
+   tetap ada (novelnya tetap ada); statusnya is_banned = true. */
+function showAuthorBlockConfirm(btn) {
+  const id = btn.dataset.blockAuthor;
+  const name = btn.dataset.authorName || '';
+  const username = btn.dataset.authorUsername || '';
+  const label = name + (username ? ' (@' + username + ')' : '');
+  openModal('Blokir Penulis — ' + (name || username || id),
+    '<form id="blockAuthorForm">' +
+    '<p>Yakin ingin memblokir penulis <strong>' + escHtml(label) + '</strong>?</p>' +
+    '<div class="form-field"><label>Alasan blokir<textarea name="reason" rows="3" required placeholder="cth. Melanggar Syarat Layanan: spam di chat."></textarea></label></div>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelBlockAuthor">Batal</button>' +
+    '<button type="submit" class="btn btn-danger">Blokir Penulis</button></div></form>');
+  $('#cancelBlockAuthor').addEventListener('click', closeModal);
+  $('#blockAuthorForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const reason = String(new FormData(e.target).get('reason') || '').trim();
+    if (!reason) { toast('Alasan blokir wajib diisi.', true); return; }
+    try {
+      await api('/authors/' + id + '/block', { method: 'POST', body: { reason } });
+      closeModal();
+      toast('Penulis "' + (name || username || id) + '" diblokir.');
+      renderAuthors();
+    } catch (err) {
+      toast('Gagal memblokir penulis: ' + err.message, true);
+    }
+  });
+}
+
+/* Konfirmasi buka blokir penulis — tanpa alasan. */
+function showAuthorUnblockConfirm(btn) {
+  const id = btn.dataset.unblockAuthor;
+  const name = btn.dataset.authorName || '';
+  const username = btn.dataset.authorUsername || '';
+  const label = name + (username ? ' (@' + username + ')' : '');
+  openModal('Buka Blokir Penulis — ' + (name || username || id),
+    '<form id="unblockAuthorForm">' +
+    '<p>Yakin ingin membuka blokir penulis <strong>' + escHtml(label) + '</strong>?</p>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelUnblockAuthor">Batal</button>' +
+    '<button type="submit" class="btn btn-success">Buka Blokir</button></div></form>');
+  $('#cancelUnblockAuthor').addEventListener('click', closeModal);
+  $('#unblockAuthorForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/authors/' + id + '/unblock', { method: 'POST', body: {} });
+      closeModal();
+      toast('Blokir penulis "' + (name || username || id) + '" dibuka.');
+      renderAuthors();
+    } catch (err) {
+      toast('Gagal membuka blokir penulis: ' + err.message, true);
     }
   });
 }
@@ -1203,6 +1665,23 @@ async function renderCoins() {
     return parts.length ? parts.join(' · ') : '-';
   };
 
+  /* Detail transaksi: Edge sudah memetakan detail ("Judul Novel ·
+     Bab N") — pakai apa adanya. Bila belum (detail kosong), petakan
+     ref_id "<uuid>:<nomor>" memakai daftar novel yang sudah dimuat;
+     bila novel tidak ketemu, "Buka bab N"; bila ref_id bukan pola
+     itu, label jenis dari source. Jangan pernah tampilkan UUID mentah. */
+  const txDetail = (t) => {
+    const d = String(t.detail || '').trim();
+    if (d && !/^ref:/i.test(d) && !isUuid(d)) return d;
+    const ref = String(t.ref_id || '');
+    const m = ref.match(/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(\d+)$/i);
+    if (m) {
+      const n = novels.find((x) => x.id != null && String(x.id) === m[1]);
+      return n ? n.title + ' · Bab ' + m[2] : 'Buka bab ' + m[2];
+    }
+    return txSourceLabel(t);
+  };
+
   /* ---- Form "Beri Koin" ---- */
   const grantAuthors = authors.filter((a) => a.id != null);
   const grantLabel = (a) => (a.name || '') + (a.username ? ' @' + a.username : '') || displayUserName(a.id);
@@ -1250,7 +1729,7 @@ async function renderCoins() {
       (royaltiesError
         ? statCard('Royalti Dibayarkan', '–', 'gagal dimuat')
         : statCard('Royalti Dibayarkan', fmtRp(totalRoyaltyRp), royaltyRows.length + ' pembayaran')) +
-      statCard('Harga bab premium', '5 koin', 'bab 11+ · gratis bab 1–10') +
+      statCard('Harga per bab', '3 koin', 'harga default · 5 bab pertama gratis') +
     '</div>' +
     grantCard +
     '<div class="card"><div class="card-head"><h2>Royalti penulis</h2></div>' +
@@ -1270,7 +1749,7 @@ async function renderCoins() {
         txs.map((t) => {
           const userLabel = displayUserName(t.user);
           return '<tr><td>' + escHtml(t.date) + '</td><td>' + (userLabel === '-' ? '-' : '@' + escHtml(userLabel)) + '</td><td>' + escHtml(t.type) + '</td>' +
-          '<td>' + escHtml(t.detail) + '</td><td class="num">' + escHtml(t.amount) + '</td></tr>';
+          '<td>' + escHtml(txDetail(t)) + '</td><td class="num">' + escHtml(t.amount) + '</td></tr>';
         }).join('') +
         '</tbody></table></div>'
       : '<p class="empty">Belum ada transaksi.</p>') + '</div>';
