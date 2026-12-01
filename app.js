@@ -330,6 +330,11 @@ async function api(path, options) {
     if (path.startsWith('/authors/') && (path.endsWith('/block') || path.endsWith('/unblock'))) {
       return call('/sites/' + slug + path, { method: 'POST', body: opts.body || {} });
     }
+    /* Beri/cabut VIP manual (level 0-10) — sampul nama + bingkai
+       avatar penulis mengikuti level ini. */
+    if (path.startsWith('/authors/') && path.endsWith('/vip')) {
+      return call('/sites/' + slug + path, { method: 'POST', body: opts.body || {} });
+    }
     /* Tangguhkan/pulihkan novel atau satu bab. Bila Edge menjawab 501
        (migrasi Nara belum dijalankan), call() melempar pesan error
        dari server — tampilkan apa adanya, jangan klaim berhasil. */
@@ -394,6 +399,22 @@ function normChapter(c) {
     status: c.status || '',
   });
 }
+/* Level VIP efektif — SAMA seperti Nara Novel: vip_override (ditetapkan
+   admin) menang atas hitungan top-up; tanpa override, hitung dari
+   total_topup_rp dengan ambang yang sama (Rp10rb, 25rb, 50rb, 100rb,
+   250rb, 500rb, 1jt, 2,5jt, 5jt, 10jt). */
+const VIP_THRESHOLDS = [10000, 25000, 50000, 100000, 250000, 500000, 1000000, 2500000, 5000000, 10000000];
+function vipEffectiveLevel(a) {
+  if (!a) return '';
+  if (a.vip_override != null && a.vip_override !== '') {
+    const v = parseInt(a.vip_override, 10);
+    return (v >= 1 && v <= 10) ? v : '';
+  }
+  const total = Number(a.total_topup_rp || 0) || 0;
+  let level = 0;
+  for (const t of VIP_THRESHOLDS) if (total >= t) level++;
+  return level || '';
+}
 function normAuthor(a) {
   if (!a) return a;
   return Object.assign({}, a, {
@@ -407,10 +428,11 @@ function normAuthor(a) {
     reads: a.total_reads != null ? a.total_reads : (a.reads || 0),
     label: a.label || 'Penulis Lepas',
     joined: a.joined || a.created_at || '',
-    /* VIP hanya DITAMPILKAN di halaman Penulis bila ada di data.
-       Sistem VIP dibangun terpisah (chat Nara Novel) — jangan duplikasi. */
-    vip_level: a.vip_level || a.vipLevel || '',
-    vip_frame: a.vip_frame || a.vipFrame || '',
+    /* VIP: tampilkan level efektif — vip_override (Beri VIP manual)
+       atau hitungan top-up bila tidak ada override. Bingkai yang
+       dipilih penulis (avatar_border) tampil di bawahnya bila ada. */
+    vip_level: a.vip_level || a.vipLevel || vipEffectiveLevel(a),
+    vip_frame: a.vip_frame || a.vipFrame || (a.avatar_border ? 'Bingkai VIP ' + a.avatar_border : ''),
     is_banned: !!a.is_banned,
     banned_reason: a.banned_reason || '',
     banned_at: a.banned_at || null,
@@ -553,6 +575,11 @@ function normActivity(a) {
     if (verb === 'block') text = actorPrefix + 'Memblokir penulis ' + who + reasonPart;
     else if (verb === 'unblock') text = actorPrefix + 'Membuka blokir penulis ' + who;
     else if (verb === 'delete') text = actorPrefix + 'Menghapus penulis ' + who;
+    else if (/vip/.test(action)) {
+      const lvl = numField('level');
+      if (/revoke|hapus/.test(action)) text = actorPrefix + 'Menghapus VIP penulis ' + who + reasonPart;
+      else text = actorPrefix + 'Memberi VIP ' + (lvl != null ? lvl : '') + ' ke penulis ' + who + reasonPart;
+    }
   } else if (isContract) {
     if (verb === 'approve') text = actorPrefix + 'Menyetujui kontrak novel ' + quoted(title) + (who ? ' (' + who + ')' : '');
     else if (verb === 'reject') text = actorPrefix + 'Menolak kontrak novel ' + quoted(title) + reasonPart;
@@ -674,7 +701,7 @@ function getActiveSite() {
 /* ============================================================
    ROUTER — hash routing
    #/dashboard #/situs #/novel #/novel/<id> #/penulis #/kontrak
-   #/chat #/laporan #/koin #/banner
+   #/chat #/laporan #/koin #/banner #/sampul
    ============================================================ */
 const ROUTES = {
   dashboard: renderDashboard,
@@ -686,6 +713,7 @@ const ROUTES = {
   laporan: renderReports,
   koin: renderCoins,
   banner: renderBanners,
+  sampul: renderNameCovers,
   event: renderBanners, // alias: halaman "Banner & Event" juga melayani #/event
 };
 
@@ -1434,16 +1462,21 @@ async function renderAuthors() {
       '<td>' + (a.is_banned
         ? '<button class="btn btn-small btn-success" type="button" data-unblock-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Buka Blokir</button> '
         : '<button class="btn btn-small btn-danger" type="button" data-block-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Blokir</button> ') +
+      '<button class="btn btn-small" type="button" data-vip-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '" data-author-vip="' + escHtml(a.vip_level || '') + '">Beri VIP</button> ' +
       '<button class="btn btn-small btn-danger" type="button" data-del-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Hapus</button></td></tr>';
     }).join('') +
     '</tbody></table></div></div>' +
     notice('Label: <strong>Penulis Nara</strong> = penulis kontrak Nara Novel, ' +
     '<strong>Penulis Lepas</strong> = menulis tanpa kontrak, <strong>Pembaca</strong> = akun pembaca biasa. ' +
-    'Kolom VIP hanya menampilkan level/frame VIP penulis bila ada di data situs — sistem VIP dikelola terpisah, bukan dari sini.', 'penulis-label');
+    'Kolom VIP menampilkan level efektif (override admin atau hitungan top-up). ' +
+    '<strong>Beri VIP</strong> dipakai admin untuk penulis yang banyak berkontribusi — ' +
+    'sampul nama + bingkai avatar penulis mengikuti level yang diberikan. ' +
+    'Lihat semua sampul di halaman <strong>Sampul Nama</strong>.', 'penulis-label');
 
   $$('[data-del-author]').forEach((b) => b.addEventListener('click', () => showAuthorDeleteConfirm(b)));
   $$('[data-block-author]').forEach((b) => b.addEventListener('click', () => showAuthorBlockConfirm(b)));
   $$('[data-unblock-author]').forEach((b) => b.addEventListener('click', () => showAuthorUnblockConfirm(b)));
+  $$('[data-vip-author]').forEach((b) => b.addEventListener('click', () => showAuthorVipModal(b)));
 }
 
 /* Konfirmasi hapus penulis — WAJIB untuk aksi destruktif. Novel
@@ -1529,6 +1562,102 @@ function showAuthorUnblockConfirm(btn) {
       toast('Gagal membuka blokir penulis: ' + err.message, true);
     }
   });
+}
+
+/* Beri/cabut VIP manual ke penulis pilihan — keputusan admin (mis.
+   penulis yang banyak berkontribusi). Level 1-10 memberi vip_override
+   + avatar_border = level (sampul nama + bingkai avatar mengikuti
+   level ini); level 0 menghapus VIP manual — VIP kembali dihitung
+   otomatis dari total top-up penulis. */
+function showAuthorVipModal(btn) {
+  const id = btn.dataset.vipAuthor;
+  const name = btn.dataset.authorName || '';
+  const username = btn.dataset.authorUsername || '';
+  const current = parseInt(btn.dataset.authorVip || '0', 10) || 0;
+  const label = name + (username ? ' (@' + username + ')' : '');
+  const options = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((lv) =>
+    '<option value="' + lv + '"' + (lv === current ? ' selected' : '') + '>VIP ' + lv + '</option>').join('');
+  openModal('Beri VIP — ' + (name || username || id),
+    '<form id="vipAuthorForm">' +
+    '<p>Beri VIP ke <strong>' + escHtml(label) + '</strong>. Sampul nama + bingkai avatar penulis ' +
+    'akan mengikuti level yang dipilih (lihat halaman <strong>Sampul Nama</strong>).</p>' +
+    '<p class="muted">VIP saat ini: ' + (current ? '<strong>VIP ' + current + '</strong>' : 'belum VIP') + '.</p>' +
+    '<div class="form-field"><label>Level VIP<select name="level">' + options + '</select></label></div>' +
+    '<div class="form-field"><label>Catatan (opsional)<input name="reason" type="text" placeholder="cth. Penulis aktif, 20 novel, 1 jt dibaca"></label></div>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelVipAuthor">Batal</button>' +
+    (current ? '<button type="button" class="btn btn-danger" id="revokeVipAuthor">Hapus VIP</button>' : '') +
+    '<button type="submit" class="btn btn-p">Beri VIP</button></div></form>');
+  $('#cancelVipAuthor').addEventListener('click', closeModal);
+  const revokeBtn = $('#revokeVipAuthor');
+  if (revokeBtn) {
+    revokeBtn.addEventListener('click', async () => {
+      try {
+        await api('/authors/' + id + '/vip', { method: 'POST', body: { level: 0 } });
+        closeModal();
+        toast('VIP penulis "' + (name || username || id) + '" dihapus (kembali ke hitungan top-up).');
+        renderAuthors();
+      } catch (err) {
+        toast('Gagal menghapus VIP: ' + err.message, true);
+      }
+    });
+  }
+  $('#vipAuthorForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const level = parseInt(String(fd.get('level') || '0'), 10) || 0;
+    const reason = String(fd.get('reason') || '').trim();
+    if (level < 1 || level > 10) { toast('Pilih level VIP 1-10.', true); return; }
+    try {
+      await api('/authors/' + id + '/vip', { method: 'POST', body: { level, reason } });
+      closeModal();
+      toast('Penulis "' + (name || username || id) + '" diberi VIP ' + level + '.');
+      renderAuthors();
+    } catch (err) {
+      toast('Gagal memberi VIP: ' + err.message, true);
+    }
+  });
+}
+
+/* ---------- Sampul Nama ---------- */
+/* Daftar sampul nama (tanpa teks — nama ditaruh situs di atas gambar).
+   File ada di assets/name-covers/ repo CMS ini. 'ready' = gambar sudah
+   ada; yang belum dibuat tampil sebagai kartu "segera dibuat" supaya
+   admin tahu set lengkapnya. */
+const NAME_COVERS = [
+  { key: 'vip-1', label: 'VIP 1', file: 'assets/name-covers/vip-1.webp', ready: true, desc: 'Biru gelap, garis tipis, glow redup.' },
+  { key: 'vip-2', label: 'VIP 2', file: '', ready: false, desc: 'Biru terang, gelombang sangat halus.' },
+  { key: 'vip-3', label: 'VIP 3', file: '', ready: false, desc: 'Teal, gelombang halus, glow ringan.' },
+  { key: 'vip-4', label: 'VIP 4', file: '', ready: false, desc: 'Hijau emerald, gelombang ringan.' },
+  { key: 'vip-5', label: 'VIP 5', file: 'assets/name-covers/vip-5.webp', ready: true, desc: 'Ungu, gelombang sedang, cahaya jelas.' },
+  { key: 'vip-6', label: 'VIP 6', file: '', ready: false, desc: 'Magenta, gelombang sedang + sedikit sinar.' },
+  { key: 'vip-7', label: 'VIP 7', file: '', ready: false, desc: 'Merah crimson, gelombang kuat, sinar.' },
+  { key: 'vip-8', label: 'VIP 8', file: '', ready: false, desc: 'Oranye, gelombang kuat + partikel.' },
+  { key: 'vip-9', label: 'VIP 9', file: '', ready: false, desc: 'Emas-putih, gelombang besar, sangat terang.' },
+  { key: 'vip-10', label: 'VIP 10', file: 'assets/name-covers/vip-10.webp', ready: true, desc: 'Ungu + emas, dua lapis cahaya, paling megah.' },
+  { key: 'penulis-biasa', label: 'Penulis Biasa', file: 'assets/name-covers/penulis-biasa.webp', ready: true, desc: 'Kotak biasa, warna ungu saja — tanpa cahaya.' },
+  { key: 'penulis-kontrak', label: 'Penulis Kontrak', file: '', ready: false, desc: 'Kotak biasa, warna emas saja — tanpa cahaya.' },
+];
+
+function renderNameCovers() {
+  const app = $('#app');
+  const cards = NAME_COVERS.map((c) => {
+    if (!c.ready) {
+      return '<div class="cover-card cover-soon"><div class="cover-preview cover-empty"><span>Segera dibuat</span></div>' +
+        '<div class="cover-meta"><strong>' + escHtml(c.label) + '</strong><small>' + escHtml(c.desc) + '</small></div></div>';
+    }
+    return '<div class="cover-card"><div class="cover-preview" style="background-image:url(\'' + escHtml(c.file) + '\')">' +
+      '<span class="cover-name">Nama Penulis</span></div>' +
+      '<div class="cover-meta"><strong>' + escHtml(c.label) + '</strong><small>' + escHtml(c.desc) + '</small>' +
+      '<small class="muted">' + escHtml(c.file) + '</small></div></div>';
+  }).join('');
+  app.innerHTML = pageHead('Sampul Nama', NAME_COVERS.filter((c) => c.ready).length + ' dari ' + NAME_COVERS.length + ' sampul siap') +
+    siteGuard() +
+    notice('Sampul nama = latar di belakang teks nama (tanpa teks di gambarnya — nama ditaruh situs di atas gambar). ' +
+    'Tiap level VIP beda warna + gelombang + cahayanya; makin tinggi makin megah. ' +
+    'Penulis biasa &amp; kontrak pakai kotak biasa, warna saja. ' +
+    '<strong>Pemberian dilakukan manual oleh admin</strong> dari halaman Penulis → tombol <strong>Beri VIP</strong> ' +
+    '— mis. untuk penulis yang banyak berkontribusi, atau bila sampul otomatis di website sedang error.', 'sampul-info') +
+    '<div class="cover-grid">' + cards + '</div>';
 }
 
 /* ---------- Tinjau Kontrak ---------- */

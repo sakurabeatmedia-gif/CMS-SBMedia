@@ -2741,6 +2741,114 @@ async function handle(req: Request): Promise<Response> {
       });
     }
 
+    // ----- POST /sites/:slug/authors/:id/vip — beri/cabut VIP manual -----
+    // Admin menentukan VIP penulis (mis. penulis yang banyak berkontribusi).
+    // Body: { level (int 0-10, wajib), reason? (catatan admin, opsional) }.
+    // level 1-10: vip_override = level, avatar_border = level — sampul nama
+    // + bingkai avatar penulis mengikuti level ini (lihat halaman Sampul
+    // Nama di panel). level 0: hapus VIP manual — vip_override = null,
+    // avatar_border = 0, VIP kembali dihitung otomatis dari total_topup_rp.
+    if (
+      method === "POST" && parts.length === 5 && parts[0] === "sites" &&
+      parts[2] === "authors" && parts[4] === "vip"
+    ) {
+      const slug = parts[1];
+      const id = parts[3];
+      if (
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+          .test(id)
+      ) {
+        return err(req, 400, "id penulis wajib diisi (uuid).");
+      }
+      const body = await readJsonBody(req);
+      const level = Number(body.level);
+      if (!Number.isInteger(level) || level < 0 || level > 10) {
+        return err(req, 400, "level harus bilangan bulat 0-10 (0 = hapus VIP).");
+      }
+      const reason = String(body.reason ?? "").trim();
+      // (a) Penulis harus ada (ambil username/display_name untuk audit).
+      const found = await proxyToSite(
+        slug,
+        "authors",
+        `select=id,username,display_name,vip_override,avatar_border,total_topup_rp&id=eq.${
+          encodeURIComponent(id)
+        }`,
+        "GET",
+        null,
+      );
+      if (found.status >= 400) {
+        return found.status === 404
+          ? err(req, 404, "Penulis tidak ditemukan.")
+          : json(req, found.status, {
+            ok: false,
+            error: "Gagal memeriksa penulis.",
+            data: found.data,
+          });
+      }
+      if (!Array.isArray(found.data) || found.data.length === 0) {
+        return err(req, 404, "Penulis tidak ditemukan.");
+      }
+      const vipAuthor = found.data[0] as Record<string, unknown>;
+      const vipUsername = String(vipAuthor.username ?? "");
+      const vipDisplayName = String(vipAuthor.display_name ?? "");
+      // (b) PATCH vip_override + avatar_border.
+      const patch = level === 0
+        ? { vip_override: null, avatar_border: 0 }
+        : { vip_override: level, avatar_border: level };
+      const upd = await proxyToSite(
+        slug,
+        "authors",
+        `id=eq.${encodeURIComponent(id)}`,
+        "PATCH",
+        patch,
+      );
+      if (upd.status >= 400) {
+        // Kolom belum ada di Nara (migrasi VIP belum dijalankan):
+        // PostgREST menolak kolom tak dikenal (PGRST204 / 400).
+        const msg = JSON.stringify(upd.data ?? "");
+        if (
+          upd.status === 404 ||
+          /vip_override|avatar_border|column.*does not exist|PGRST204/i
+            .test(msg)
+        ) {
+          return err(
+            req,
+            501,
+            "Fitur VIP belum tersedia di situs ini (kolom vip_override/avatar_border belum ada di tabel authors — migrasi VIP belum dijalankan).",
+          );
+        }
+        return json(req, upd.status, {
+          ok: false,
+          error: level === 0
+            ? "Gagal menghapus VIP penulis."
+            : "Gagal memberi VIP ke penulis.",
+          data: upd.data,
+        });
+      }
+      const author = (Array.isArray(upd.data) ? upd.data[0] : upd.data) as
+        | Record<string, unknown>
+        | undefined;
+      // (c) Audit + respons.
+      await writeAudit({
+        admin_email: admin.email,
+        action: level === 0 ? "author.vip.revoke" : "author.vip.grant",
+        site_slug: slug,
+        target_type: "author",
+        target_id: id,
+        detail: {
+          username: vipUsername,
+          display_name: vipDisplayName,
+          level,
+          reason,
+        },
+      });
+      return json(req, 200, {
+        ok: true,
+        author: author ?? vipAuthor,
+        level,
+      });
+    }
+
     // ----- GET /contracts/pending -----
     if (
       method === "GET" && parts.length === 2 && parts[0] === "contracts" &&
