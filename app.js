@@ -346,6 +346,15 @@ async function api(path, options) {
     if (path.startsWith('/novels/') && (path.endsWith('/suspend') || path.endsWith('/unsuspend'))) {
       return call('/sites/' + slug + path, { method: 'POST', body: opts.body || {} });
     }
+    /* Jadikan Premium/Gratis novel (admin, tanpa permintaan penulis)
+       + samakan harga semua bab berbayar — body { premium, price?,
+       grant_contract? } / { price, from_chapter? }. */
+    if (path.startsWith('/novels/') && path.endsWith('/premium')) {
+      return call('/sites/' + slug + path, { method: 'POST', body: opts.body || {} });
+    }
+    if (path.startsWith('/novels/') && path.endsWith('/chapters/prices')) {
+      return call('/sites/' + slug + path, { method: 'POST', body: opts.body || {} });
+    }
   }
   if (method === 'PATCH') {
     if (path.startsWith('/novels/')) {
@@ -1100,7 +1109,10 @@ async function renderNovels(param) {
       '<td>' + (n.premium ? '<span class="badge badge-amber">Premium</span>' : '<span class="badge badge-gray">Gratis</span>') + '</td>' +
       '<td>' + (n.status === 'suspended'
         ? '<button class="btn btn-small btn-success" type="button" data-unsuspend-novel="' + escHtml(n.id) + '">Pulihkan</button>'
-        : '<button class="btn btn-small btn-danger" type="button" data-suspend-novel="' + escHtml(n.id) + '">Tangguhkan</button>') + '</td></tr>'
+        : '<button class="btn btn-small btn-danger" type="button" data-suspend-novel="' + escHtml(n.id) + '">Tangguhkan</button>') + ' ' +
+        (n.premium
+          ? '<button class="btn btn-small" type="button" data-unpremium-novel="' + escHtml(n.id) + '">Jadikan Gratis</button>'
+          : '<button class="btn btn-small" type="button" data-premium-novel="' + escHtml(n.id) + '">Jadikan Premium</button>') + '</td></tr>'
     ).join('') : '<tr><td colspan="7" class="empty">Tidak ada novel yang cocok.</td></tr>';
     /* Klik baris -> detail; klik tombol aksi (Tangguhkan/Pulihkan)
        tidak boleh ikut menavigasi. */
@@ -1115,6 +1127,14 @@ async function renderNovels(param) {
     $$('#novelRows [data-unsuspend-novel]').forEach((b) => b.addEventListener('click', () => {
       const n = novels.find((x) => String(x.id) === b.dataset.unsuspendNovel);
       if (n) showNovelUnsuspendConfirm(n, () => renderNovels());
+    }));
+    $$('#novelRows [data-premium-novel]').forEach((b) => b.addEventListener('click', () => {
+      const n = novels.find((x) => String(x.id) === b.dataset.premiumNovel);
+      if (n) showNovelPremiumForm(n, () => renderNovels());
+    }));
+    $$('#novelRows [data-unpremium-novel]').forEach((b) => b.addEventListener('click', () => {
+      const n = novels.find((x) => String(x.id) === b.dataset.unpremiumNovel);
+      if (n) showNovelUnpremiumConfirm(n, () => renderNovels());
     }));
   };
   $('#novelSearch').addEventListener('input', draw);
@@ -1153,6 +1173,9 @@ async function renderNovelDetail(id) {
     (suspended
       ? '<button class="btn btn-success" id="btnUnsuspendNovel" type="button">Pulihkan</button> '
       : '<button class="btn btn-danger" id="btnSuspendNovel" type="button">Tangguhkan</button> ') +
+    (novel.premium
+      ? '<button class="btn" id="btnUnpremiumNovel" type="button">Jadikan Gratis</button> '
+      : '<button class="btn" id="btnPremiumNovel" type="button">Jadikan Premium</button> ') +
     '<button class="btn btn-danger" id="btnDeleteNovel" type="button">Hapus Novel</button></p>' +
     '<div class="card"><dl class="kv">' +
     '<dt>Penulis</dt><dd>' + escHtml(novel.author) + '</dd>' +
@@ -1171,13 +1194,14 @@ async function renderNovelDetail(id) {
       ? '<p class="empty">Daftar bab gagal dimuat: ' + escHtml(chaptersError) + '</p>'
       : (list.length === 0
         ? '<p class="empty">Belum ada bab.</p>'
-        : '<div class="table-wrap"><table><thead><tr><th>Bab</th><th>Judul</th><th>Status</th><th class="num">Harga</th><th class="num">Jumlah kata</th><th>Aksi</th></tr></thead><tbody>' +
+        : '<div class="bulk-price"><label>Harga semua bab berbayar (Bab 6 ke atas): <input type="number" id="bulkPrice" min="1" max="10" value="3" style="width:64px"> koin</label> <button class="btn btn-small" id="btnBulkPrice" type="button">Terapkan ke semua bab berbayar</button> <small class="muted">Bab 1–5 selalu gratis. 1 koin = Rp100.</small></div>' +
+          '<div class="table-wrap"><table><thead><tr><th>Bab</th><th>Judul</th><th>Status</th><th class="num">Harga</th><th class="num">Jumlah kata</th><th>Aksi</th></tr></thead><tbody>' +
           list.map((c) =>
             '<tr><td>Bab ' + (c.chapter_number != null ? c.chapter_number : '–') + '</td>' +
             '<td><strong>' + escHtml(c.title || '(tanpa judul)') + '</strong>' +
             (c.status === 'suspended' && c.suspended_reason ? '<br><small>Alasan: ' + escHtml(c.suspended_reason) + '</small>' : '') + '</td>' +
             '<td>' + chapterStatusBadge(c.status) + '</td>' +
-            '<td class="num">' + chapterPriceLabel(c) + '</td>' +
+            '<td class="num"><input type="number" min="0" max="10" step="1" value="' + (c.coin_price == null ? '' : Number(c.coin_price)) + '" placeholder="3" data-price-input="' + escHtml(c.id) + '" style="width:60px" aria-label="Harga bab ' + (c.chapter_number != null ? c.chapter_number : '') + '"> koin <button class="btn btn-small" type="button" data-save-price="' + escHtml(c.id) + '">Simpan</button></td>' +
             '<td class="num">' + (c.word_count != null ? fmtNum(Number(c.word_count)) : '–') + '</td>' +
             '<td><button class="btn btn-small" type="button" data-view-chapter="' + escHtml(c.id) + '">Lihat Isi</button> ' +
             (c.status === 'suspended'
@@ -1192,6 +1216,35 @@ async function renderNovelDetail(id) {
   if (suspendBtn) suspendBtn.addEventListener('click', () => showNovelSuspendConfirm(novel));
   const unsuspendBtn = $('#btnUnsuspendNovel');
   if (unsuspendBtn) unsuspendBtn.addEventListener('click', () => showNovelUnsuspendConfirm(novel));
+  const premiumBtn = $('#btnPremiumNovel');
+  if (premiumBtn) premiumBtn.addEventListener('click', () => showNovelPremiumForm(novel));
+  const unpremiumBtn = $('#btnUnpremiumNovel');
+  if (unpremiumBtn) unpremiumBtn.addEventListener('click', () => showNovelUnpremiumConfirm(novel));
+  const bulkBtn = $('#btnBulkPrice');
+  if (bulkBtn) bulkBtn.addEventListener('click', async () => {
+    const price = Number(($('#bulkPrice') || {}).value);
+    if (!Number.isInteger(price) || price < 1 || price > 10) { toast('Harga harus 1–10 koin.', true); return; }
+    try {
+      const res = await api('/novels/' + novel.id + '/chapters/prices', { method: 'POST', body: { price, from_chapter: 6 } });
+      toast('Harga ' + (res.updated != null ? res.updated : 'semua') + ' bab berbayar disamakan jadi ' + price + ' koin.');
+      renderNovelDetail(novel.id);
+    } catch (err) {
+      toast('Gagal menyamakan harga bab: ' + err.message, true);
+    }
+  });
+  $$('[data-save-price]').forEach((b) => b.addEventListener('click', async () => {
+    const input = document.querySelector('[data-price-input="' + b.dataset.savePrice + '"]');
+    const price = Number(input ? input.value : NaN);
+    if (!Number.isInteger(price) || price < 0 || price > 10) { toast('Harga harus 0–10 koin (0 = gratis).', true); return; }
+    const c = findChapter(b.dataset.savePrice);
+    try {
+      await api('/novels/' + novel.id + '/chapters/' + b.dataset.savePrice, { method: 'PATCH', body: { coin_price: price } });
+      toast('Harga Bab ' + (c && c.chapter_number != null ? c.chapter_number : '') + ' diubah jadi ' + price + ' koin.');
+      renderNovelDetail(novel.id);
+    } catch (err) {
+      toast('Gagal mengubah harga bab: ' + err.message, true);
+    }
+  }));
   const findChapter = (cid) => list.find((c) => String(c.id) === String(cid));
   $$('[data-view-chapter]').forEach((b) => b.addEventListener('click', () => {
     const c = findChapter(b.dataset.viewChapter);
@@ -1336,6 +1389,61 @@ function showNovelUnsuspendConfirm(novel, onDone) {
       done();
     } catch (err) {
       toast('Gagal memulihkan novel: ' + err.message, true);
+    }
+  });
+}
+
+/* Jadikan Premium (admin, tanpa permintaan penulis) — harga bab
+   berbayar + beri kontrak ke penulis supaya lencana kontrak dan
+   halaman Penghasilan aktif (dipakai untuk menguji rantai kontrak:
+   buka bab berbayar -> royalti 70% tercatat). onDone default: muat
+   ulang detail novel. */
+function showNovelPremiumForm(novel, onDone) {
+  const done = typeof onDone === 'function' ? onDone : () => renderNovelDetail(novel.id);
+  openModal('Jadikan Premium — ' + novel.title,
+    '<form id="premiumNovelForm">' +
+    '<p>Novel <strong>' + escHtml(novel.title) + '</strong> akan jadi <strong>Premium</strong> tanpa perlu penulis mengajukan kontrak.</p>' +
+    '<p>Bab 1–5 tetap gratis. Bab 6 ke atas terkunci dan dibayar pembaca per bab.</p>' +
+    '<div class="form-field"><label>Harga per bab berbayar (koin, 1–10)<input name="price" type="number" min="1" max="10" step="1" value="3" required></label></div>' +
+    '<div class="form-field"><label><input name="grant_contract" type="checkbox" checked> Beri kontrak ke penulis novel ini</label><p class="muted">Penulis dapat lencana Penulis Kontrak dan bisa melihat halaman Penghasilan. Tanpa ini, royalti tetap tercatat tapi penulis tidak bisa melihatnya. Bila novel ini sudah punya kontrak, tidak dibuat lagi.</p></div>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelPremiumNovel">Batal</button>' +
+    '<button type="submit" class="btn">Jadikan Premium</button></div></form>');
+  $('#cancelPremiumNovel').addEventListener('click', closeModal);
+  $('#premiumNovelForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const price = Number(fd.get('price'));
+    if (!Number.isInteger(price) || price < 1 || price > 10) { toast('Harga harus 1–10 koin.', true); return; }
+    try {
+      const res = await api('/novels/' + novel.id + '/premium', { method: 'POST', body: { premium: true, price, grant_contract: fd.get('grant_contract') === 'on' } });
+      closeModal();
+      toast('Novel "' + novel.title + '" kini Premium (' + price + ' koin/bab' + (res.contract === 'granted' ? ', kontrak diberikan' : res.contract === 'already' ? ', kontrak sudah ada' : res.contract === 'failed' ? ', TAPI kontrak GAGAL diberikan' : '') + ').');
+      done();
+    } catch (err) {
+      toast('Gagal menjadikan Premium: ' + err.message, true);
+    }
+  });
+}
+
+/* Kembalikan novel Premium ke Gratis — harga bab + kontrak dibiarkan. */
+function showNovelUnpremiumConfirm(novel, onDone) {
+  const done = typeof onDone === 'function' ? onDone : () => renderNovelDetail(novel.id);
+  openModal('Jadikan Gratis — ' + novel.title,
+    '<form id="unpremiumNovelForm">' +
+    '<p>Novel <strong>' + escHtml(novel.title) + '</strong> kembali <strong>Gratis</strong> — semua bab bisa dibaca tanpa koin.</p>' +
+    '<p>Harga bab yang sudah diatur tetap tersimpan (dipakai lagi bila novel dijadikan Premium). Kontrak penulis, bila ada, tetap berlaku.</p>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelUnpremiumNovel">Batal</button>' +
+    '<button type="submit" class="btn">Jadikan Gratis</button></div></form>');
+  $('#cancelUnpremiumNovel').addEventListener('click', closeModal);
+  $('#unpremiumNovelForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/novels/' + novel.id + '/premium', { method: 'POST', body: { premium: false } });
+      closeModal();
+      toast('Novel "' + novel.title + '" kembali Gratis.');
+      done();
+    } catch (err) {
+      toast('Gagal menjadikan Gratis: ' + err.message, true);
     }
   });
 }

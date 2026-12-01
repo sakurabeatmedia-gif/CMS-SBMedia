@@ -1109,6 +1109,23 @@ function renderActivityText(
     }
     case "author.name_cover.revoke":
       return withReason(`Menghapus sampul manual penulis ${who}`);
+    case "novel.premium.grant": {
+      const ct = String(d.contract ?? "").trim();
+      const ctNote = ct === "granted"
+        ? ", kontrak penulis diberikan"
+        : ct === "already"
+        ? ", kontrak sudah ada"
+        : ct === "failed"
+        ? ", kontrak GAGAL diberikan"
+        : "";
+      return `Menjadikan novel ${qt(d.title)} Premium (${num(d.price)} koin/bab${ctNote})`;
+    }
+    case "novel.premium.revoke":
+      return `Mengembalikan novel ${qt(d.title)} ke Gratis`;
+    case "chapter.price.update":
+      return `Mengubah harga Bab ${chNo} ${q(d.title)} (novel ${qt(d.novel_title)}) menjadi ${num(d.coin_price)} koin`;
+    case "chapter.price.bulk":
+      return `Menyamakan harga ${num(d.updated_count)} bab (novel ${qt(d.novel_title)}, dari Bab ${num(d.from_chapter)}) menjadi ${num(d.price)} koin/bab`;
     case "coins.grant": {
       const cur = String(d.currency ?? "koin").trim() || "koin";
       return withReason(`Memberi ${num(d.amount)} ${cur} ke ${who}`);
@@ -2179,6 +2196,397 @@ async function handle(req: Request): Promise<Response> {
       });
     }
 
+    // ----- POST /sites/:slug/novels/:id/premium — Jadikan Premium/Gratis (admin) -----
+    // Admin membuat novel jadi Premium TANPA permintaan/kontrak dari
+    // penulis (dipakai juga untuk menguji rantai kontrak: buka bab
+    // berbayar -> royalti 70% tercatat di author_royalties).
+    // Body: { premium (bool, wajib), price? (int 1-10, default 3,
+    // harga bab berbayar), grant_contract? (bool, default true) }.
+    // premium=true: novels.is_premium=true; bab 1-5 dipaksa coin_price=0
+    // (aturan situs: 5 bab pertama selalu gratis); bab 6+ disamakan ke
+    // price. grant_contract=true: beri/terima kontrak penulis novel
+    // ini (contract_applications status 'approved') supaya lencana
+    // kontrak + halaman Penghasilan penulis aktif; bila sudah ada
+    // pengajuan aktif (pending/approved) untuk novel ini, yang pending
+    // diubah jadi approved, yang approved dibiarkan.
+    // premium=false: is_premium=false saja (harga bab + kontrak
+    // dibiarkan — kunci hilang karena is_premium false).
+    if (
+      method === "POST" && parts.length === 5 && parts[0] === "sites" &&
+      parts[2] === "novels" && parts[4] === "premium"
+    ) {
+      const slug = parts[1];
+      const id = parts[3];
+      if (
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+          .test(id)
+      ) {
+        return err(req, 400, "id novel wajib diisi (uuid).");
+      }
+      const body = await readJsonBody(req);
+      if (typeof body.premium !== "boolean") {
+        return err(req, 400, "premium (boolean) wajib diisi.");
+      }
+      const wantPremium = body.premium === true;
+      let price = 3;
+      if (body.price !== undefined && body.price !== null) {
+        price = Number(body.price);
+        if (!Number.isInteger(price) || price < 1 || price > 10) {
+          return err(req, 400, "price harus bilangan bulat 1-10 koin.");
+        }
+      }
+      const grantContract = body.grant_contract !== false;
+      // (a) Novel harus ada (ambil judul + author_id untuk kontrak).
+      const foundNovel = await proxyToSite(
+        slug,
+        "novels",
+        `select=id,title,author_id,is_premium&id=eq.${
+          encodeURIComponent(id)
+        }`,
+        "GET",
+        null,
+      );
+      if (foundNovel.status >= 400) {
+        return foundNovel.status === 404
+          ? err(req, 404, "Novel tidak ditemukan.")
+          : json(req, foundNovel.status, {
+            ok: false,
+            error: "Gagal memeriksa novel.",
+            data: foundNovel.data,
+          });
+      }
+      if (!Array.isArray(foundNovel.data) || foundNovel.data.length === 0) {
+        return err(req, 404, "Novel tidak ditemukan.");
+      }
+      const premNovel = foundNovel.data[0] as Record<string, unknown>;
+      const premTitle = String(premNovel.title ?? "");
+      const premAuthorId = String(premNovel.author_id ?? "");
+      // (b) PATCH is_premium.
+      const updNovel = await proxyToSite(
+        slug,
+        "novels",
+        `id=eq.${encodeURIComponent(id)}`,
+        "PATCH",
+        { is_premium: wantPremium, updated_at: new Date().toISOString() },
+      );
+      if (updNovel.status >= 400) {
+        const msg = JSON.stringify(updNovel.data ?? "");
+        if (
+          updNovel.status === 404 ||
+          /is_premium|column.*does not exist|PGRST204/i.test(msg)
+        ) {
+          return err(
+            req,
+            501,
+            "Fitur Premium belum tersedia di situs ini (kolom is_premium belum ada di tabel novels — jalankan migrasi premium Nara).",
+          );
+        }
+        return json(req, updNovel.status, {
+          ok: false,
+          error: "Gagal mengubah status Premium novel.",
+          data: updNovel.data,
+        });
+      }
+      let contract: string = "skipped";
+      if (wantPremium) {
+        // (c) Bab 1-5 gratis (0), bab 6+ disamakan ke harga pilihan.
+        const freeUpd = await proxyToSite(
+          slug,
+          "chapters",
+          `novel_id=eq.${encodeURIComponent(id)}&chapter_number=lte.5`,
+          "PATCH",
+          { coin_price: 0 },
+        );
+        const paidUpd = await proxyToSite(
+          slug,
+          "chapters",
+          `novel_id=eq.${encodeURIComponent(id)}&chapter_number=gte.6`,
+          "PATCH",
+          { coin_price: price },
+        );
+        if (freeUpd.status >= 400 || paidUpd.status >= 400) {
+          const msg = JSON.stringify(
+            (freeUpd.status >= 400 ? freeUpd.data : paidUpd.data) ?? "",
+          );
+          if (/coin_price|column.*does not exist|PGRST204/i.test(msg)) {
+            return err(
+              req,
+              501,
+              "Fitur Premium belum tersedia di situs ini (kolom coin_price belum ada di tabel chapters — jalankan migrasi premium Nara).",
+            );
+          }
+          return json(req, 502, {
+            ok: false,
+            error: "Novel sudah Premium, tetapi harga bab gagal disamakan.",
+            data: freeUpd.status >= 400 ? freeUpd.data : paidUpd.data,
+          });
+        }
+        // (d) Kontrak penulis (opsional, default ya).
+        if (grantContract && premAuthorId) {
+          const existing = await proxyToSite(
+            slug,
+            "contract_applications",
+            `select=id,status&novel_id=eq.${encodeURIComponent(id)}` +
+              `&status=in.(pending,approved)&limit=1`,
+            "GET",
+            null,
+          );
+          const exRow = (Array.isArray(existing.data)
+            ? existing.data[0]
+            : undefined) as Record<string, unknown> | undefined;
+          if (exRow && String(exRow.status ?? "") === "approved") {
+            contract = "already";
+          } else if (exRow && String(exRow.status ?? "") === "pending") {
+            const ap = await proxyToSite(
+              slug,
+              "contract_applications",
+              `id=eq.${encodeURIComponent(String(exRow.id ?? ""))}`,
+              "PATCH",
+              {
+                status: "approved",
+                reviewed_at: new Date().toISOString(),
+                review_note: "Disetujui admin lewat Jadikan Premium.",
+              },
+            );
+            contract = ap.status >= 400 ? "failed" : "granted";
+          } else {
+            const ins = await proxyToSite(
+              slug,
+              "contract_applications",
+              "",
+              "POST",
+              {
+                novel_id: id,
+                author_id: premAuthorId,
+                status: "approved",
+                reviewed_at: new Date().toISOString(),
+                review_note: "Diberi admin lewat Jadikan Premium.",
+              },
+            );
+            contract = ins.status >= 400 ? "failed" : "granted";
+          }
+        }
+      }
+      // (e) Audit + respons.
+      await writeAudit({
+        admin_email: admin.email,
+        action: wantPremium ? "novel.premium.grant" : "novel.premium.revoke",
+        site_slug: slug,
+        target_type: "novel",
+        target_id: id,
+        detail: {
+          title: premTitle,
+          author_id: premAuthorId,
+          price: wantPremium ? price : null,
+          contract,
+        },
+      });
+      return json(req, 200, {
+        ok: true,
+        novel: (Array.isArray(updNovel.data) ? updNovel.data[0] : updNovel.data) ??
+          premNovel,
+        premium: wantPremium,
+        price: wantPremium ? price : null,
+        contract,
+      });
+    }
+
+    // ----- PATCH /sites/:slug/novels/:id/chapters/:chapterId — ubah harga satu bab -----
+    // Body: { coin_price (int 0-10, wajib) }. 0 = bab gratis walau novel
+    // Premium. Harga mengikuti aturan situs (1 koin = Rp100; diamond 3x).
+    if (
+      method === "PATCH" && parts.length === 6 && parts[0] === "sites" &&
+      parts[2] === "novels" && parts[4] === "chapters"
+    ) {
+      const slug = parts[1];
+      const id = parts[3];
+      const chapterId = parts[5];
+      const body = await readJsonBody(req);
+      const coinPrice = Number(body.coin_price);
+      if (
+        body.coin_price === undefined ||
+        !Number.isInteger(coinPrice) || coinPrice < 0 || coinPrice > 10
+      ) {
+        return err(req, 400, "coin_price harus bilangan bulat 0-10 koin.");
+      }
+      const foundCh = await proxyToSite(
+        slug,
+        "chapters",
+        `select=id,novel_id,chapter_number,title,coin_price&novel_id=eq.${
+          encodeURIComponent(id)
+        }&id=eq.${encodeURIComponent(chapterId)}&limit=1`,
+        "GET",
+        null,
+      );
+      if (foundCh.status >= 400) {
+        return foundCh.status === 404
+          ? err(req, 404, "Bab tidak ditemukan.")
+          : json(req, foundCh.status, {
+            ok: false,
+            error: "Gagal memeriksa bab.",
+            data: foundCh.data,
+          });
+      }
+      const chRow = (Array.isArray(foundCh.data) ? foundCh.data[0] : undefined) as
+        | Record<string, unknown>
+        | undefined;
+      if (!chRow) return err(req, 404, "Bab tidak ditemukan.");
+      let chNovelTitle = "";
+      const chNovelRes = await proxyToSite(
+        slug,
+        "novels",
+        `select=id,title&id=eq.${encodeURIComponent(id)}`,
+        "GET",
+        null,
+      );
+      if (Array.isArray(chNovelRes.data) && chNovelRes.data[0]) {
+        chNovelTitle = String(
+          (chNovelRes.data[0] as Record<string, unknown>).title ?? "",
+        );
+      }
+      const updCh = await proxyToSite(
+        slug,
+        "chapters",
+        `id=eq.${encodeURIComponent(chapterId)}`,
+        "PATCH",
+        { coin_price: coinPrice },
+      );
+      if (updCh.status >= 400) {
+        const msg = JSON.stringify(updCh.data ?? "");
+        if (
+          updCh.status === 404 ||
+          /coin_price|column.*does not exist|PGRST204/i.test(msg)
+        ) {
+          return err(
+            req,
+            501,
+            "Fitur Premium belum tersedia di situs ini (kolom coin_price belum ada di tabel chapters — jalankan migrasi premium Nara).",
+          );
+        }
+        return json(req, updCh.status, {
+          ok: false,
+          error: "Gagal mengubah harga bab.",
+          data: updCh.data,
+        });
+      }
+      await writeAudit({
+        admin_email: admin.email,
+        action: "chapter.price.update",
+        site_slug: slug,
+        target_type: "chapter",
+        target_id: chapterId,
+        detail: {
+          novel_id: id,
+          novel_title: chNovelTitle,
+          chapter_number: chRow.chapter_number ?? null,
+          title: String(chRow.title ?? ""),
+          coin_price: coinPrice,
+        },
+      });
+      return json(req, 200, {
+        ok: true,
+        chapter: (Array.isArray(updCh.data) ? updCh.data[0] : updCh.data) ??
+          chRow,
+        coin_price: coinPrice,
+      });
+    }
+
+    // ----- POST /sites/:slug/novels/:id/chapters/prices — samakan harga bab berbayar -----
+    // Body: { price (int 1-10, wajib), from_chapter? (int, default 6) }.
+    // Mengubah coin_price SEMUA bab dengan nomor >= from_chapter jadi
+    // price (bab di bawah itu tidak disentuh — 1-5 tetap gratis).
+    if (
+      method === "POST" && parts.length === 6 && parts[0] === "sites" &&
+      parts[2] === "novels" && parts[4] === "chapters" &&
+      parts[5] === "prices"
+    ) {
+      const slug = parts[1];
+      const id = parts[3];
+      const body = await readJsonBody(req);
+      const price = Number(body.price);
+      if (
+        body.price === undefined ||
+        !Number.isInteger(price) || price < 1 || price > 10
+      ) {
+        return err(req, 400, "price harus bilangan bulat 1-10 koin.");
+      }
+      let fromChapter = 6;
+      if (body.from_chapter !== undefined && body.from_chapter !== null) {
+        fromChapter = Number(body.from_chapter);
+        if (!Number.isInteger(fromChapter) || fromChapter < 1) {
+          return err(req, 400, "from_chapter harus bilangan bulat >= 1.");
+        }
+      }
+      const novelRes = await proxyToSite(
+        slug,
+        "novels",
+        `select=id,title&id=eq.${encodeURIComponent(id)}`,
+        "GET",
+        null,
+      );
+      if (novelRes.status >= 400) {
+        return novelRes.status === 404
+          ? err(req, 404, "Novel tidak ditemukan.")
+          : json(req, novelRes.status, {
+            ok: false,
+            error: "Gagal memeriksa novel.",
+            data: novelRes.data,
+          });
+      }
+      if (!Array.isArray(novelRes.data) || novelRes.data.length === 0) {
+        return err(req, 404, "Novel tidak ditemukan.");
+      }
+      const bulkTitle = String(
+        (novelRes.data[0] as Record<string, unknown>).title ?? "",
+      );
+      const bulk = await proxyToSite(
+        slug,
+        "chapters",
+        `novel_id=eq.${encodeURIComponent(id)}` +
+          `&chapter_number=gte.${fromChapter}`,
+        "PATCH",
+        { coin_price: price },
+      );
+      if (bulk.status >= 400) {
+        const msg = JSON.stringify(bulk.data ?? "");
+        if (
+          bulk.status === 404 ||
+          /coin_price|column.*does not exist|PGRST204/i.test(msg)
+        ) {
+          return err(
+            req,
+            501,
+            "Fitur Premium belum tersedia di situs ini (kolom coin_price belum ada di tabel chapters — jalankan migrasi premium Nara).",
+          );
+        }
+        return json(req, bulk.status, {
+          ok: false,
+          error: "Gagal menyamakan harga bab.",
+          data: bulk.data,
+        });
+      }
+      const updatedCount = Array.isArray(bulk.data) ? bulk.data.length : 0;
+      await writeAudit({
+        admin_email: admin.email,
+        action: "chapter.price.bulk",
+        site_slug: slug,
+        target_type: "novel",
+        target_id: id,
+        detail: {
+          novel_title: bulkTitle,
+          price,
+          from_chapter: fromChapter,
+          updated_count: updatedCount,
+        },
+      });
+      return json(req, 200, {
+        ok: true,
+        price,
+        from_chapter: fromChapter,
+        updated: updatedCount,
+      });
+    }
+
     // ----- POST /sites/:slug/novels/:id/suspend | /unsuspend — tangguhkan/buka novel -----
     // Kolom di tabel novels (migrasi Nara): status 'suspended' +
     // suspended_reason text + suspended_at timestamptz. Bila migrasi
@@ -3081,6 +3489,10 @@ async function handle(req: Request): Promise<Response> {
         body.site ?? url.searchParams.get("site") ?? "nara_novel",
       ).trim().toLowerCase();
       const status = parts[2] === "approve" ? "approved" : "rejected";
+      // Kolom review di contract_applications: status, reviewed_at,
+      // review_note. TIDAK ada kolom reviewed_by (dulu sempat dikirim
+      // dan ditolak PostgREST) — siapa yang menyetujui tercatat di
+      // audit log (admin_email), bukan di baris kontrak.
       const { status: st, data } = await proxyToSite(
         site,
         "contract_applications",
@@ -3088,8 +3500,13 @@ async function handle(req: Request): Promise<Response> {
         "PATCH",
         {
           status,
-          reviewed_by: admin.email,
           reviewed_at: new Date().toISOString(),
+          review_note: String(
+            body.review_note ??
+              (status === "approved"
+                ? "Disetujui admin dari CMS."
+                : "Ditolak admin dari CMS."),
+          ),
         },
       );
       if (st >= 400) {

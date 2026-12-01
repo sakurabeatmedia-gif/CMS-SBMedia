@@ -357,6 +357,7 @@ tbody tr:hover { background: var(--surface-muted); }
 .cover-card.cover-clickable:hover .cover-preview, .cover-card.cover-clickable:focus-visible .cover-preview { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }
 .cover-card.cover-clickable .cover-preview { background-color: transparent; }
 .cover-give-btn { margin-top: 8px; }
+.bulk-price { margin: 0 0 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .cover-preview { position: relative; aspect-ratio: 3 / 1; background-size: cover; background-position: center; display: flex; align-items: center; justify-content: center; }
 .cover-name { color: #fff; font-size: 20px; font-weight: 700; text-shadow: 0 1px 8px rgba(0, 0, 0, .65); letter-spacing: .3px; padding: 0 10px; text-align: center; }
 .cover-empty { background: var(--accent-soft); color: var(--muted); font-size: 14px; }
