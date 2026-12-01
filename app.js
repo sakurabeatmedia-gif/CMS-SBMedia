@@ -18,7 +18,7 @@
 /* Isi dengan URL Edge Function CMS saat deploy, mis.
    'https://<ref>.supabase.co/functions/v1/cms-api'.
    Kosong = mode demo. JANGAN isi key anon/service di sini. */
-const CMS_API_URL = '';
+const CMS_API_URL = 'https://lfitqurosymyilkzjnax.supabase.co/functions/v1/cms-api';
 
 const SESSION_KEY = 'cms_admin';
 const SITES_KEY = 'cms_sites_demo';
