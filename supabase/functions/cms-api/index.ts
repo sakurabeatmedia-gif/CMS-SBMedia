@@ -2249,7 +2249,10 @@ async function handle(req: Request): Promise<Response> {
     // penulis (dipakai juga untuk menguji rantai kontrak: buka bab
     // berbayar -> royalti 70% tercatat di author_royalties).
     // Body: { premium (bool, wajib), price? (int 1-10, default 3,
-    // harga bab berbayar), grant_contract? (bool, default true) }.
+    // harga bab berbayar), prices? (harga PER BAB:
+    // [{chapter_number, coin_price}] atau {"6": 2} — menggantikan
+    // harga seragam untuk bab yang disebut), grant_contract? (bool,
+    // default true) }.
     // premium=true: novels.is_premium=true; bab 1-5 dipaksa coin_price=0
     // (aturan situs: 5 bab pertama selalu gratis); bab 6+ disamakan ke
     // price. grant_contract=true: beri/terima kontrak penulis novel
@@ -2282,6 +2285,40 @@ async function handle(req: Request): Promise<Response> {
         if (!Number.isInteger(price) || price < 1 || price > 10) {
           return err(req, 400, "price harus bilangan bulat 1-10 koin.");
         }
+      }
+      // Harga per bab (opsional): [{chapter_number, coin_price}] atau
+      // {"6": 2, "7": 5}. Bila ada, menggantikan harga seragam untuk
+      // bab yang disebut; bab 6+ yang tidak disebut ikut harga seragam.
+      let perChapter: { n: number; p: number }[] | null = null;
+      if (body.prices !== undefined && body.prices !== null) {
+        const raw = body.prices as unknown;
+        const entries: [unknown, unknown][] = Array.isArray(raw)
+          ? (raw as Record<string, unknown>[]).map((r) => [
+            r?.chapter_number,
+            r?.coin_price,
+          ] as [unknown, unknown])
+          : Object.entries(raw as Record<string, unknown>);
+        perChapter = [];
+        for (const [cn, cp] of entries) {
+          const n = Number(cn);
+          const p = Number(cp);
+          if (!Number.isInteger(n) || n < 6) {
+            return err(
+              req,
+              400,
+              "prices: chapter_number harus bilangan bulat >= 6.",
+            );
+          }
+          if (!Number.isInteger(p) || p < 0 || p > 10) {
+            return err(
+              req,
+              400,
+              "prices: coin_price harus bilangan bulat 0-10 koin.",
+            );
+          }
+          perChapter.push({ n, p });
+        }
+        if (perChapter.length === 0) perChapter = null;
       }
       const grantContract = body.grant_contract !== false;
       // (a) Novel harus ada (ambil judul + author_id untuk kontrak).
@@ -2337,7 +2374,9 @@ async function handle(req: Request): Promise<Response> {
       }
       let contract: string = "skipped";
       if (wantPremium) {
-        // (c) Bab 1-5 gratis (0), bab 6+ disamakan ke harga pilihan.
+        // (c) Bab 1-5 gratis (0); bab 6+ sesuai harga (per bab bila
+        // dikirim, kalau tidak harga seragam; bab 6+ yang tidak
+        // disebut di prices ikut harga seragam).
         const freeUpd = await proxyToSite(
           slug,
           "chapters",
@@ -2345,17 +2384,52 @@ async function handle(req: Request): Promise<Response> {
           "PATCH",
           { coin_price: 0 },
         );
-        const paidUpd = await proxyToSite(
-          slug,
-          "chapters",
-          `novel_id=eq.${encodeURIComponent(id)}&chapter_number=gte.6`,
-          "PATCH",
-          { coin_price: price },
-        );
-        if (freeUpd.status >= 400 || paidUpd.status >= 400) {
-          const msg = JSON.stringify(
-            (freeUpd.status >= 400 ? freeUpd.data : paidUpd.data) ?? "",
+        let paidErr: { status: number; data: unknown } | null = null;
+        if (freeUpd.status >= 400) paidErr = freeUpd;
+        const applyPrice = async (filter: string, p: number) => {
+          const r = await proxyToSite(
+            slug,
+            "chapters",
+            `novel_id=eq.${encodeURIComponent(id)}&${filter}`,
+            "PATCH",
+            { coin_price: p },
           );
+          if (r.status >= 400 && !paidErr) paidErr = r;
+        };
+        if (perChapter) {
+          const byPrice = new Map<number, number[]>();
+          for (const { n, p } of perChapter) {
+            const arr = byPrice.get(p) ?? [];
+            arr.push(n);
+            byPrice.set(p, arr);
+          }
+          for (const [p, nums] of byPrice) {
+            await applyPrice(`chapter_number=in.(${nums.join(",")})`, p);
+          }
+          const mentioned = new Set(perChapter.map((x) => x.n));
+          const allCh = await proxyToSite(
+            slug,
+            "chapters",
+            `select=chapter_number&novel_id=eq.${
+              encodeURIComponent(id)
+            }&chapter_number=gte.6`,
+            "GET",
+            null,
+          );
+          const unmentioned = (Array.isArray(allCh.data) ? allCh.data : [])
+            .map((r) => Number((r as Record<string, unknown>).chapter_number))
+            .filter((n) => Number.isInteger(n) && !mentioned.has(n));
+          if (unmentioned.length > 0) {
+            await applyPrice(
+              `chapter_number=in.(${unmentioned.join(",")})`,
+              price,
+            );
+          }
+        } else {
+          await applyPrice("chapter_number=gte.6", price);
+        }
+        if (paidErr) {
+          const msg = JSON.stringify(paidErr.data ?? "");
           if (/coin_price|column.*does not exist|PGRST204/i.test(msg)) {
             return err(
               req,
@@ -2366,7 +2440,7 @@ async function handle(req: Request): Promise<Response> {
           return json(req, 502, {
             ok: false,
             error: "Novel sudah Premium, tetapi harga bab gagal disamakan.",
-            data: freeUpd.status >= 400 ? freeUpd.data : paidUpd.data,
+            data: paidErr.data,
           });
         }
         // (d) Kontrak penulis (opsional, default ya).
@@ -2426,6 +2500,7 @@ async function handle(req: Request): Promise<Response> {
           title: premTitle,
           author_id: premAuthorId,
           price: wantPremium ? price : null,
+          prices: wantPremium && perChapter ? perChapter.length : null,
           contract,
         },
       });
@@ -2435,6 +2510,7 @@ async function handle(req: Request): Promise<Response> {
           premNovel,
         premium: wantPremium,
         price: wantPremium ? price : null,
+        prices: wantPremium && perChapter ? perChapter.length : null,
         contract,
       });
     }
