@@ -26,6 +26,11 @@
   --sidebar-w: 220px;
 }
 
+/* Atribut hidden harus selalu menyembunyikan elemen — tanpa ini,
+   display: flex pada .modal-overlay/.login-screen/.app-shell menimpa
+   hidden sehingga modal/layar login/toast tetap tampil. */
+[hidden] { display: none !important; }
+
 * { box-sizing: border-box; }
 
 html, body { margin: 0; padding: 0; }
