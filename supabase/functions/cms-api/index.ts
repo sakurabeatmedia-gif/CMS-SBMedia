@@ -1198,6 +1198,14 @@ function renderActivityText(
     }
     case "upload.image":
       return `Mengunggah gambar ${q(d.path)}`;
+    case "comment.hide":
+      return "Menyembunyikan komentar";
+    case "comment.restore":
+      return "Memulihkan komentar";
+    case "comment.delete":
+      return "Menghapus komentar";
+    case "announcement.send":
+      return `Mengirim pengumuman ${q(d.title)} ke ${num(d.count)} pengguna`;
     case "chat.delete":
       return "Menghapus pesan chat";
     case "chat.mute":
@@ -1494,8 +1502,12 @@ async function handle(req: Request): Promise<Response> {
       const siteFilter = site
         ? `site_slug=eq.${encodeURIComponent(site)}&`
         : "";
+      const limitRaw = Number(url.searchParams.get("limit") ?? "50");
+      const limit = Number.isInteger(limitRaw) && limitRaw > 0
+        ? Math.min(limitRaw, 200)
+        : 50;
       const { status, data } = await cmsTableFetch(
-        `cms_audit_log?${siteFilter}select=id,site_slug,admin_email,action,target_type,target_id,detail,created_at&order=created_at.desc&limit=50`,
+        `cms_audit_log?${siteFilter}select=id,site_slug,admin_email,action,target_type,target_id,detail,created_at&order=created_at.desc&limit=${limit}`,
         "GET",
       );
       if (status >= 400 || !Array.isArray(data)) {
@@ -3867,6 +3879,195 @@ async function handle(req: Request): Promise<Response> {
         contracted_authors: list,
         royalties_unavailable: royaltiesUnavailable,
       });
+    }
+
+    // ----- Komentar: daftar + sembunyikan/pulihkan/hapus -----
+    // Situs hanya menampilkan komentar status=approved, jadi
+    // "sembunyikan" = status rejected (bisa dipulihkan), "hapus" =
+    // DELETE beneran (comment_likes ikut terhapus via ON DELETE CASCADE).
+    if (
+      method === "GET" && parts.length === 3 && parts[0] === "sites" &&
+      parts[2] === "comments"
+    ) {
+      const slug = parts[1];
+      const statusFilter = (url.searchParams.get("status") ?? "").trim();
+      const q = (url.searchParams.get("q") ?? "").trim();
+      const limitRaw = Number(url.searchParams.get("limit") ?? "100");
+      const limit = Number.isInteger(limitRaw) && limitRaw > 0
+        ? Math.min(limitRaw, 200)
+        : 100;
+      const statusQs = ["approved", "rejected", "pending"].includes(statusFilter)
+        ? `&status=eq.${statusFilter}`
+        : "";
+      const { status, data } = await proxyToSite(
+        slug,
+        "comments",
+        `select=id,novel_id,author_id,author_name,content,status,created_at&order=created_at.desc&limit=${limit}${statusQs}`,
+        "GET",
+        null,
+      );
+      if (status >= 400 || !Array.isArray(data)) {
+        return json(req, status >= 400 ? status : 500, {
+          ok: false,
+          error: "Gagal memuat komentar.",
+          data,
+        });
+      }
+      const rows = data as Record<string, unknown>[];
+      const novelIds = [...new Set(rows.map((r) => String(r.novel_id ?? "")).filter(Boolean))];
+      const titleById = new Map<string, string>();
+      if (novelIds.length) {
+        const novRes = await proxyToSite(
+          slug,
+          "novels",
+          `select=id,title&id=in.(${novelIds.map((x) => encodeURIComponent(x)).join(",")})&limit=200`,
+          "GET",
+          null,
+        );
+        if (Array.isArray(novRes.data)) {
+          for (const n of novRes.data as Record<string, unknown>[]) {
+            titleById.set(String(n.id), String(n.title ?? "-"));
+          }
+        }
+      }
+      const needle = q.toLowerCase();
+      const comments = rows
+        .map((r) => ({
+          id: r.id,
+          novel_id: r.novel_id,
+          novel_title: titleById.get(String(r.novel_id ?? "")) ?? "-",
+          author_id: r.author_id,
+          author_name: r.author_name,
+          content: r.content,
+          status: r.status,
+          created_at: r.created_at,
+        }))
+        .filter((c) =>
+          !needle ||
+          String(c.author_name ?? "").toLowerCase().includes(needle) ||
+          String(c.content ?? "").toLowerCase().includes(needle) ||
+          String(c.novel_title ?? "").toLowerCase().includes(needle)
+        );
+      return json(req, 200, { ok: true, comments });
+    }
+    if (
+      method === "POST" && parts.length === 5 && parts[0] === "sites" &&
+      parts[2] === "comments" &&
+      (parts[4] === "hide" || parts[4] === "restore" || parts[4] === "delete")
+    ) {
+      const slug = parts[1];
+      const id = parts[3];
+      const mode = parts[4];
+      const action = mode === "hide"
+        ? "comment.hide"
+        : mode === "restore"
+        ? "comment.restore"
+        : "comment.delete";
+      if (mode === "delete") {
+        const { status, data } = await proxyToSite(
+          slug,
+          "comments",
+          `id=eq.${encodeURIComponent(id)}`,
+          "DELETE",
+          null,
+        );
+        if (status >= 400) {
+          return json(req, status, {
+            ok: false,
+            error: "Gagal menghapus komentar.",
+            data,
+          });
+        }
+      } else {
+        const { status, data } = await proxyToSite(
+          slug,
+          "comments",
+          `id=eq.${encodeURIComponent(id)}`,
+          "PATCH",
+          { status: mode === "hide" ? "rejected" : "approved" },
+        );
+        if (status >= 400) {
+          return json(req, status, {
+            ok: false,
+            error: mode === "hide"
+              ? "Gagal menyembunyikan komentar."
+              : "Gagal memulihkan komentar.",
+            data,
+          });
+        }
+      }
+      await writeAudit({
+        admin_email: admin.email,
+        action,
+        site_slug: slug,
+        target_type: "comment",
+        target_id: id,
+        detail: {},
+      });
+      return json(req, 200, { ok: true });
+    }
+
+    // ----- Pengumuman: kirim notifikasi ke SEMUA pengguna -----
+    // Satu baris notifications per penulis (type 'announcement').
+    // Situs menampilkan title/body/link di daftar notifikasi + badge.
+    if (
+      method === "POST" && parts.length === 3 && parts[0] === "sites" &&
+      parts[2] === "announcements"
+    ) {
+      const slug = parts[1];
+      const body = await readJsonBody(req);
+      const title = String(body.title ?? "").trim();
+      const content = String(body.body ?? "").trim();
+      const link = String(body.link ?? "").trim();
+      if (!title) return err(req, 400, "Judul pengumuman wajib diisi.");
+      if (!content) return err(req, 400, "Isi pengumuman wajib diisi.");
+      if (link && !/^(beranda|jelajahi|peringkat|event|tulis|perpustakaan|akun|\/novel\/[0-9a-f-]+)$/i.test(link)) {
+        return err(req, 400, "Tautan pengumuman tidak dikenal.");
+      }
+      const auRes = await proxyToSite(
+        slug,
+        "authors",
+        "select=id&limit=1000",
+        "GET",
+        null,
+      );
+      if (auRes.status >= 400 || !Array.isArray(auRes.data)) {
+        return json(req, auRes.status >= 400 ? auRes.status : 500, {
+          ok: false,
+          error: "Gagal memuat daftar pengguna.",
+          data: auRes.data,
+        });
+      }
+      const ids = (auRes.data as Record<string, unknown>[]).map((a) => String(a.id));
+      let sent = 0;
+      for (let i = 0; i < ids.length; i += 100) {
+        const chunk = ids.slice(i, i + 100).map((author_id) => ({
+          author_id,
+          type: "announcement",
+          title: title.slice(0, 200),
+          body: content.slice(0, 2000),
+          link: link || "",
+          is_read: false,
+        }));
+        const ins = await proxyToSite(slug, "notifications", "", "POST", chunk);
+        if (ins.status >= 400) {
+          return json(req, ins.status, {
+            ok: false,
+            error: `Gagal mengirim pengumuman (terkirim ${sent} dari ${ids.length}).`,
+            data: ins.data,
+          });
+        }
+        sent += chunk.length;
+      }
+      await writeAudit({
+        admin_email: admin.email,
+        action: "announcement.send",
+        site_slug: slug,
+        target_type: "announcement",
+        target_id: null,
+        detail: { title, count: sent },
+      });
+      return json(req, 200, { ok: true, sent });
     }
 
     // ----- GET /sites/:slug/finance — Laporan Keuangan platform -----

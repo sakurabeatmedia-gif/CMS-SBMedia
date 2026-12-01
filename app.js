@@ -288,10 +288,14 @@ async function api(path, options) {
       const r = await call('/sites/' + slug + '/finance' + d);
       return dataOf(r, 'finance') || null;
     }
-    if (path === '/activity') {
-      const r = await call('/sites/' + slug + '/activity');
+    if (path === '/activity' || path.startsWith('/activity?')) {
+      const r = await call('/sites/' + slug + path);
       const rows = dataOf(r, 'activity');
       return (Array.isArray(rows) ? rows : []).map(normActivity);
+    }
+    if (path.startsWith('/comments')) {
+      const r = await call('/sites/' + slug + path);
+      return dataOf(r, 'comments') || [];
     }
     if (path === '/banners') {
       const r = await call('/sites/' + slug + '/banners');
@@ -330,6 +334,12 @@ async function api(path, options) {
     }
     if (path.startsWith('/reports/') && (path.endsWith('/resolve') || path.endsWith('/reject'))) {
       return call(path, { method: 'POST', body: Object.assign({ site: slug }, opts.body || {}) });
+    }
+    if (path.startsWith('/comments/') && (path.endsWith('/hide') || path.endsWith('/restore') || path.endsWith('/delete'))) {
+      return call('/sites/' + slug + path, { method: 'POST' });
+    }
+    if (path === '/announcements') {
+      return call('/sites/' + slug + '/announcements', { method: 'POST', body: opts.body || {} });
     }
     if (path === '/banners' || path === '/events') {
       const kind = path === '/banners' ? 'Banner' : 'Event';
@@ -746,7 +756,8 @@ function txSourceLabel(t) {
     mission_read: 'Misi baca', read: 'Misi baca',
     referral: 'Referral', topup: 'Top-up', top_up: 'Top-up',
     grant: 'Pemberian admin', admin_grant: 'Pemberian admin',
-    unlock: 'Buka bab', purchase: 'Pembelian', refund: 'Pengembalian',
+    unlock: 'Buka bab', chapter_unlock: 'Buka bab', unlock_chapter: 'Buka bab',
+    purchase: 'Pembelian', refund: 'Pengembalian',
     royalty: 'Royalti', mission: 'Misi',
   };
   const src = String(t.source || t.kind || t.type || '').trim();
@@ -781,9 +792,12 @@ const ROUTES = {
   kontrak: renderContracts,
   chat: renderChat,
   laporan: renderReports,
+  komentar: renderComments,
   koin: renderCoins,
   keuangan: renderFinance,
+  log: renderActivityLog,
   banner: renderBanners,
+  pengumuman: renderAnnouncements,
   sampul: renderNameCovers,
   event: renderBanners, // alias: halaman "Banner & Event" juga melayani #/event
 };
@@ -1058,13 +1072,22 @@ async function renderDashboard() {
         '<li><div class="list-body"><div class="list-title"><a href="#/novel/' + n.id + '">' + escHtml(n.title) + '</a></div>' +
         '<div class="list-meta">' + escHtml(n.author) + ' · ' + n.chapters + ' bab · ' + fmtNum(n.reads) + ' dibaca</div></div>' +
         statusBadge(n.status) + '</li>').join('') + '</ul></div>' +
-    '<div class="card"><div class="card-head"><h2>Aktivitas terakhir</h2></div>' +
+    '<div class="card"><div class="card-head"><h2>Ekspor Data</h2></div>' +
+      '<p class="muted">Unduh data situs sebagai CSV — untuk laporan pusat atau arsip.</p>' +
+      '<div class="list-actions" style="flex-wrap:wrap;gap:8px;display:flex">' +
+      '<button class="btn btn-small" type="button" data-export="novel">Novel (CSV)</button>' +
+      '<button class="btn btn-small" type="button" data-export="penulis">Penulis (CSV)</button>' +
+      '<button class="btn btn-small" type="button" data-export="transaksi">Transaksi Koin (CSV)</button>' +
+      '<button class="btn btn-small" type="button" data-export="royalti">Royalti (CSV)</button>' +
+      '</div></div>' +
+    '<div class="card"><div class="card-head"><h2>Aktivitas terakhir</h2><a href="#/log">Lihat semua</a></div>' +
       (activityError ? '<p class="muted">Aktivitas gagal dimuat — coba muat ulang halaman.</p>' : '') +
       (activity.length
         ? '<ul class="list">' + activity.map((a) =>
           '<li><div class="list-body"><div class="list-title">' + escHtml(a.text) + '</div>' +
           '<div class="list-meta">' + escHtml(a.time) + '</div></div></li>').join('') + '</ul>'
         : (!activityError ? '<p class="empty">Belum ada aktivitas.</p>' : '')) + '</div>';
+  $$('[data-export]').forEach((b) => b.addEventListener('click', () => exportCsv(b.dataset.export)));
 }
 
 function statCard(label, value, sub) {
@@ -1140,7 +1163,8 @@ async function renderNovels(param) {
   app.innerHTML = pageHead('Novel', fmtNum(novels.length) + ' novel di ' + getActiveSite().name) +
     siteGuard() +
     '<div class="toolbar"><input type="search" id="novelSearch" placeholder="Cari judul atau penulis..." aria-label="Cari novel">' +
-    '<select id="novelFilter" aria-label="Filter status"><option value="">Semua status</option><option>Berlanjut</option><option>Tamat</option><option>Hiatus</option></select></div>' +
+    '<select id="novelFilter" aria-label="Filter status"><option value="">Semua status</option><option>Berlanjut</option><option>Tamat</option><option>Hiatus</option></select>' +
+    '<select id="novelSchedule" aria-label="Filter jadwal tayang"><option value="">Semua jadwal</option><option value="scheduled">Terjadwal (belum tayang)</option><option value="live">Sudah tayang</option></select></div>' +
     '<div class="card"><div class="table-wrap"><table><thead><tr>' +
     '<th>Judul</th><th>Penulis</th><th>Status</th><th class="num">Bab</th><th class="num">Dibaca</th><th>Premium</th><th>Aksi</th>' +
     '</tr></thead><tbody id="novelRows"></tbody></table></div></div>';
@@ -1148,9 +1172,12 @@ async function renderNovels(param) {
   const draw = () => {
     const q = ($('#novelSearch').value || '').toLowerCase();
     const f = $('#novelFilter').value;
+    const sched = $('#novelSchedule').value;
+    const now = Date.now();
     const rows = novels.filter((n) =>
       (!q || n.title.toLowerCase().includes(q) || n.author.toLowerCase().includes(q)) &&
-      (!f || n.status === f));
+      (!f || n.status === f) &&
+      (!sched || (sched === 'scheduled' ? (n.publish_at && new Date(n.publish_at).getTime() > now) : (!n.publish_at || new Date(n.publish_at).getTime() <= now))));
     $('#novelRows').innerHTML = rows.length ? rows.map((n) =>
       '<tr class="row-click" data-novel="' + n.id + '"><td><strong>' + escHtml(n.title) + '</strong><br><small>' + escHtml(n.genre) + ' · ★ ' + n.rating + '</small></td>' +
       '<td>' + escHtml(n.author) + '</td><td>' + statusBadge(n.status) + '</td>' +
@@ -1188,6 +1215,7 @@ async function renderNovels(param) {
   };
   $('#novelSearch').addEventListener('input', draw);
   $('#novelFilter').addEventListener('change', draw);
+  $('#novelSchedule').addEventListener('change', draw);
   draw();
 }
 
@@ -2608,7 +2636,10 @@ async function renderFinance() {
     return;
   }
   const t = f.totals || {};
-  const periodLabel = f.period_days ? f.period_days + ' hari terakhir' : 'Semua waktu';
+  /* Label periode dari pilihan pengguna (state), bukan dari hasil
+     fetch — supaya subjudul langsung berubah saat pilihan diganti,
+     tidak tertinggal satu langkah menunggu fetch selesai. */
+  const periodLabel = financeDays == null ? 'Semua waktu' : financeDays === 1 ? 'Hari ini' : financeDays + ' hari terakhir';
   const moneyRow = (rows, cols) => rows.length
     ? '<div class="table-wrap"><table><thead><tr>' + cols.map((c) => '<th>' + escHtml(c) + '</th>').join('') + '</tr></thead><tbody>' + rows.join('') + '</tbody></table></div>'
     : '<p class="empty">Belum ada data pada periode ini.</p>';
@@ -2637,7 +2668,7 @@ async function renderFinance() {
     ), ['Penulis', 'Royalti (koin)', 'Royalti (Rp)', 'Bab dibuka']) + '</div>' +
     '<div class="card"><div class="card-head"><h2>Arus koin per jenis</h2></div>' +
     moneyRow((f.by_source || []).map((s) =>
-      '<tr><td>' + escHtml(txSourceLabel(s.source)) + '</td><td class="num">' + (Number(s.koin) >= 0 ? '+' : '') + fmtNum(s.koin) + ' koin</td><td class="num">' + (Number(s.diamond) ? ((Number(s.diamond) >= 0 ? '+' : '') + fmtNum(s.diamond) + ' diamond') : '—') + '</td><td class="num">' + fmtNum(s.count) + '</td></tr>'
+      '<tr><td>' + escHtml(txSourceLabel(s)) + '</td><td class="num">' + (Number(s.koin) >= 0 ? '+' : '') + fmtNum(s.koin) + ' koin</td><td class="num">' + (Number(s.diamond) ? ((Number(s.diamond) >= 0 ? '+' : '') + fmtNum(s.diamond) + ' diamond') : '—') + '</td><td class="num">' + fmtNum(s.count) + '</td></tr>'
     ), ['Jenis', 'Koin', 'Diamond', 'Transaksi']) + '</div>' +
     '<div class="card"><div class="card-head"><h2>Harian</h2></div>' +
     moneyRow((f.daily || []).map((d) =>
@@ -2650,6 +2681,152 @@ async function renderFinance() {
     renderFinance();
   });
   refreshBadges();
+}
+
+/* ---------- Komentar (moderasi) ----------
+   Situs hanya menampilkan komentar status=approved, jadi
+   "Sembunyikan" (status rejected) langsung hilang dari situs dan
+   bisa dipulihkan; "Hapus" menghapus permanen (suka ikut terhapus). */
+let commentStatusFilter = '';
+let commentQuery = '';
+async function renderComments() {
+  const app = $('#app');
+  const qs = '?limit=100' + (commentStatusFilter ? '&status=' + encodeURIComponent(commentStatusFilter) : '') + (commentQuery ? '&q=' + encodeURIComponent(commentQuery) : '');
+  let comments = [];
+  try { comments = await api('/comments' + qs); } catch (e) {
+    app.innerHTML = pageHead('Komentar', 'Gagal memuat') + siteGuard() +
+      '<div class="card"><p class="empty">Gagal memuat komentar: ' + escHtml(e.message) + '</p></div>';
+    return;
+  }
+  app.innerHTML = pageHead('Komentar', comments.length + ' komentar terbaru') + siteGuard() +
+    '<div class="card"><div class="toolbar"><input type="search" id="commentSearch" placeholder="Cari penulis, isi, atau judul novel..." value="' + escHtml(commentQuery) + '">' +
+    '<select id="commentFilter" aria-label="Filter status"><option value="">Semua status</option>' +
+    '<option value="approved"' + (commentStatusFilter === 'approved' ? ' selected' : '') + '>Ditampilkan</option>' +
+    '<option value="rejected"' + (commentStatusFilter === 'rejected' ? ' selected' : '') + '>Disembunyikan</option>' +
+    '<option value="pending"' + (commentStatusFilter === 'pending' ? ' selected' : '') + '>Menunggu</option></select></div>' +
+    (comments.length ? '<ul class="list">' + comments.map((c) =>
+      '<li><div class="list-body"><div class="list-title">' + escHtml(c.author_name || '-') + ' <span class="muted">di</span> ' + escHtml(c.novel_title || '-') + '</div>' +
+      '<div>' + escHtml(c.content || '') + '</div>' +
+      '<div class="list-meta">' + escHtml((c.created_at || '').slice(0, 10)) + ' · ' + escHtml(c.status || '') + '</div></div>' +
+      '<div class="list-actions">' +
+      (c.status === 'rejected'
+        ? '<button class="btn btn-small btn-success" type="button" data-restore-comment="' + escHtml(c.id) + '">Pulihkan</button>'
+        : '<button class="btn btn-small btn-ghost" type="button" data-hide-comment="' + escHtml(c.id) + '">Sembunyikan</button>') +
+      ' <button class="btn btn-small btn-danger" type="button" data-del-comment="' + escHtml(c.id) + '">Hapus</button>' +
+      '</div></li>').join('') + '</ul>' : '<p class="empty">Tidak ada komentar pada filter ini.</p>') + '</div>';
+  $('#commentSearch').addEventListener('input', (e) => { commentQuery = e.target.value; });
+  $('#commentSearch').addEventListener('change', () => renderComments());
+  $('#commentFilter').addEventListener('change', (e) => { commentStatusFilter = e.target.value; renderComments(); });
+  $$('[data-hide-comment]').forEach((b) => b.addEventListener('click', async () => {
+    try { await api('/comments/' + b.dataset.hideComment + '/hide', { method: 'POST' }); toast('Komentar disembunyikan dari situs.'); renderComments(); }
+    catch (e) { toast('Gagal menyembunyikan komentar: ' + e.message, true); }
+  }));
+  $$('[data-restore-comment]').forEach((b) => b.addEventListener('click', async () => {
+    try { await api('/comments/' + b.dataset.restoreComment + '/restore', { method: 'POST' }); toast('Komentar dipulihkan.'); renderComments(); }
+    catch (e) { toast('Gagal memulihkan komentar: ' + e.message, true); }
+  }));
+  $$('[data-del-comment]').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('Hapus komentar ini permanen? Suka pada komentar ini ikut terhapus.')) return;
+    try { await api('/comments/' + b.dataset.delComment + '/delete', { method: 'POST' }); toast('Komentar dihapus.'); renderComments(); }
+    catch (e) { toast('Gagal menghapus komentar: ' + e.message, true); }
+  }));
+  refreshBadges();
+}
+
+/* ---------- Pengumuman (notifikasi ke semua pengguna) ---------- */
+async function renderAnnouncements() {
+  const app = $('#app');
+  let userCount = null;
+  try { const authors = await api('/authors'); userCount = Array.isArray(authors) ? authors.length : null; } catch (e) { userCount = null; }
+  app.innerHTML = pageHead('Pengumuman', 'Kirim notifikasi ke semua pengguna situs') + siteGuard() +
+    '<div class="card"><p class="muted">Pengumuman muncul di daftar notifikasi setiap pengguna' + (userCount != null ? ' (' + fmtNum(userCount) + ' pengguna terdaftar)' : '') + ' beserta lencana angka di ikon notifikasi. Pakai untuk kabar penting: event, pemeliharaan, atau aturan baru. Bukan untuk iklan.</p>' +
+    '<form id="announceForm">' +
+    '<div class="form-field"><label>Judul pengumuman<input name="title" required maxlength="200" placeholder="cth. Pemeliharaan terjadwal malam ini"></label></div>' +
+    '<div class="form-field"><label>Isi pengumuman<textarea name="body" rows="4" required maxlength="2000" placeholder="Tulis isi pengumuman..."></textarea></label></div>' +
+    '<div class="form-field"><label>Buka halaman (opsional)<select name="link"><option value="">Tidak ada tautan</option><option value="beranda">Beranda</option><option value="jelajahi">Jelajahi Novel</option><option value="peringkat">Peringkat</option><option value="event">Event</option><option value="tulis">Tulis Cerita</option><option value="akun">Akun</option></select></label></div>' +
+    '<div class="modal-actions"><button type="submit" class="btn">Kirim ke Semua Pengguna</button></div></form></div>';
+  $('#announceForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const title = String(fd.get('title') || '').trim();
+    const body = String(fd.get('body') || '').trim();
+    if (!title || !body) { toast('Judul dan isi pengumuman wajib diisi.', true); return; }
+    if (!confirm('Kirim pengumuman "' + title + '" ke SEMUA pengguna situs?')) return;
+    try {
+      const r = await api('/announcements', { method: 'POST', body: { title, body, link: String(fd.get('link') || '') } });
+      toast('Pengumuman terkirim ke ' + fmtNum(r && r.sent != null ? r.sent : 0) + ' pengguna.');
+      e.target.reset();
+    } catch (err) { toast('Gagal mengirim pengumuman: ' + err.message, true); }
+  });
+  refreshBadges();
+}
+
+/* ---------- Log Aktivitas (audit lengkap) ---------- */
+let activityQuery = '';
+async function renderActivityLog() {
+  const app = $('#app');
+  let rows = [];
+  try { rows = await api('/activity?limit=200'); } catch (e) {
+    app.innerHTML = pageHead('Log Aktivitas', 'Gagal memuat') + siteGuard() +
+      '<div class="card"><p class="empty">Gagal memuat log: ' + escHtml(e.message) + '</p></div>';
+    return;
+  }
+  const q = activityQuery.trim().toLowerCase();
+  const shown = rows.filter((a) => !q || String(a.text || '').toLowerCase().includes(q) || String(a.admin || '').toLowerCase().includes(q));
+  app.innerHTML = pageHead('Log Aktivitas', shown.length + ' dari ' + rows.length + ' aktivitas terakhir') + siteGuard() +
+    '<div class="card"><div class="toolbar"><input type="search" id="activitySearch" placeholder="Cari aksi atau admin..." value="' + escHtml(activityQuery) + '"></div>' +
+    (shown.length ? '<ul class="list">' + shown.map((a) =>
+      '<li><div class="list-body"><div class="list-title">' + escHtml(a.text || a.action || '') + '</div>' +
+      '<div class="list-meta">' + escHtml(a.time || '') + (a.admin ? ' · ' + escHtml(a.admin) : '') + '</div></div></li>').join('') + '</ul>'
+      : '<p class="empty">Tidak ada aktivitas yang cocok.</p>') + '</div>';
+  $('#activitySearch').addEventListener('input', (e) => { activityQuery = e.target.value; renderActivityLog(); });
+  refreshBadges();
+}
+
+/* ---------- Ekspor data (CSV untuk pusat) ---------- */
+function downloadCsv(filename, cols, rows) {
+  const esc = (v) => {
+    const s = v == null ? '' : String(v);
+    return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  const csv = cols.map(esc).join(',') + '\n' + rows.map((r) => r.map(esc).join(',')).join('\n');
+  const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+}
+async function exportCsv(kind) {
+  try {
+    if (kind === 'novel') {
+      const novels = await api('/novels');
+      downloadCsv('novel-' + new Date().toISOString().slice(0, 10) + '.csv',
+        ['Judul', 'Penulis', 'Status', 'Genre', 'Bab', 'Dibaca', 'Premium'],
+        novels.map((n) => [n.title, n.author, n.status, n.genre, n.chapters, n.reads, n.premium ? 'Ya' : 'Tidak']));
+    } else if (kind === 'penulis') {
+      const authors = await api('/authors');
+      downloadCsv('penulis-' + new Date().toISOString().slice(0, 10) + '.csv',
+        ['Nama', 'Username', 'Email', 'ID', 'Label', 'VIP', 'Novel', 'Dibaca', 'Diblokir'],
+        authors.map((a) => [a.name, a.username, a.email || '', a.id, a.label || '', a.vip_level || 0, a.novel_count || 0, a.total_reads || 0, a.is_banned ? 'Ya' : 'Tidak']));
+    } else if (kind === 'transaksi') {
+      const txs = await api('/transactions');
+      downloadCsv('transaksi-koin-' + new Date().toISOString().slice(0, 10) + '.csv',
+        ['Tanggal', 'Pengguna', 'Jenis', 'Detail', 'Jumlah', 'Mata uang'],
+        txs.map((t) => [String(t.date || '').slice(0, 10), t.user || '', txSourceLabel(t.source || t.type || ''), t.detail || '', t.amount, t.currency || 'koin']));
+    } else if (kind === 'royalti') {
+      const royalties = await api('/royalties');
+      const authors = await api('/authors');
+      const novels = await api('/novels');
+      const an = (id) => { const a = authors.find((x) => String(x.id) === String(id)); return a ? (a.name || a.username || '') : String(id || ''); };
+      const nn = (id) => { const n = novels.find((x) => String(x.id) === String(id)); return n ? n.title : String(id || ''); };
+      downloadCsv('royalti-' + new Date().toISOString().slice(0, 10) + '.csv',
+        ['Penulis', 'Novel', 'Bab', 'Koin dibelanjakan', 'Royalti penulis (koin)', 'Tanggal'],
+        royalties.map((r) => [an(r.author_id), nn(r.novel_id), r.chapter_number, r.coins_spent, r.author_share, String(r.created_at || '').slice(0, 10)]));
+    }
+    toast('File CSV diunduh.');
+  } catch (e) { toast('Gagal mengekspor: ' + e.message, true); }
 }
 
 async function renderBanners() {
