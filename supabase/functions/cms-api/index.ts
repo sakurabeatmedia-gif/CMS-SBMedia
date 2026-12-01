@@ -636,24 +636,34 @@ async function normalizeCoinRows(
 // ---------- validasi body banner/event ----------
 // Field yang diizinkan: title (wajib saat POST), description, image_url,
 // link_url, sort_order, is_active, starts_at, ends_at. Field lain diabaikan.
+/* Validasi + normalisasi body banner/event untuk tabel SITUS
+   (site_banners / site_events di proyek Nara — BUKAN tabel CMS).
+   Banner: badge, title, subtitle, image_url (wajib saat buat),
+   btn1_text/btn1_target, btn2_text/btn2_target (tujuan tombol hanya
+   halaman internal situs). Event: title + body (isi event tampil di
+   halaman Event DAN sebagai teks berjalan/ticker di beranda — judul
+   + baris "Periode: ..." di body ikut terbaca ticker). Field lama
+   (description/link_url/starts_at/ends_at) tidak ada di tabel situs
+   dan diabaikan; description diterima sebagai alias subtitle/body. */
+const BANNER_TARGETS = [
+  "beranda",
+  "jelajahi",
+  "peringkat",
+  "event",
+  "tulis",
+  "perpustakaan",
+  "akun",
+];
 function parseBannerEventBody(
   body: Record<string, unknown>,
   requireTitle: boolean,
+  kind: "banners" | "events",
 ): { data: Record<string, unknown> } | { error: string } {
   const data: Record<string, unknown> = {};
   if (body.title !== undefined || requireTitle) {
     const title = String(body.title ?? "").trim();
     if (!title) return { error: "Judul wajib diisi." };
-    data.title = title;
-  }
-  if (body.description !== undefined) {
-    data.description = String(body.description ?? "").trim() || null;
-  }
-  if (body.image_url !== undefined) {
-    data.image_url = String(body.image_url ?? "").trim() || null;
-  }
-  if (body.link_url !== undefined) {
-    data.link_url = String(body.link_url ?? "").trim() || null;
+    data.title = title.slice(0, 120);
   }
   if (body.sort_order !== undefined) {
     const n = Number(body.sort_order);
@@ -663,19 +673,49 @@ function parseBannerEventBody(
   if (body.is_active !== undefined) {
     data.is_active = body.is_active === true || body.is_active === "true";
   }
-  for (const f of ["starts_at", "ends_at"]) {
-    if (body[f] !== undefined) {
-      const v = String(body[f] ?? "").trim();
-      if (!v) {
-        data[f] = null;
-      } else {
-        const d = new Date(v);
-        if (Number.isNaN(d.getTime())) {
-          return { error: `${f} bukan tanggal valid.` };
-        }
-        data[f] = d.toISOString();
-      }
+  if (kind === "banners") {
+    if (body.badge !== undefined) {
+      data.badge = String(body.badge ?? "").slice(0, 80);
     }
+    if (body.subtitle !== undefined || body.description !== undefined) {
+      data.subtitle = String(body.subtitle ?? body.description ?? "")
+        .slice(0, 500);
+    }
+    if (body.image_url !== undefined || requireTitle) {
+      const u = String(body.image_url ?? "").trim();
+      if (!u) return { error: "URL gambar banner wajib diisi." };
+      if (!/^https?:\/\//i.test(u)) {
+        return { error: "URL gambar banner harus http(s)." };
+      }
+      data.image_url = u;
+    }
+    if (body.btn1_text !== undefined) {
+      data.btn1_text = String(body.btn1_text ?? "").slice(0, 40);
+    }
+    if (body.btn1_target !== undefined) {
+      const t = String(body.btn1_target ?? "").trim();
+      data.btn1_target = BANNER_TARGETS.includes(t) ? t : "tulis";
+    }
+    if (body.btn2_text !== undefined) {
+      data.btn2_text = String(body.btn2_text ?? "").slice(0, 40);
+    }
+    if (body.btn2_target !== undefined) {
+      const t = String(body.btn2_target ?? "").trim();
+      data.btn2_target = BANNER_TARGETS.includes(t) ? t : "event";
+    }
+    if (requireTitle) {
+      if (data.btn1_target === undefined) data.btn1_target = "tulis";
+      if (data.btn2_target === undefined) data.btn2_target = "event";
+      if (data.btn1_text === undefined) data.btn1_text = "";
+      if (data.btn2_text === undefined) data.btn2_text = "";
+      if (data.badge === undefined) data.badge = "";
+      if (data.subtitle === undefined) data.subtitle = "";
+    }
+  } else {
+    if (body.body !== undefined || body.description !== undefined) {
+      data.body = String(body.body ?? body.description ?? "").slice(0, 5000);
+    }
+    if (requireTitle && data.body === undefined) data.body = "";
   }
   return { data };
 }
@@ -1470,7 +1510,11 @@ async function handle(req: Request): Promise<Response> {
       return json(req, 200, { ok: true, activity });
     }
 
-    // ----- Banner & Event (tabel CMS sendiri: cms_banners / cms_events) -----
+    // ----- Banner & Event (tabel SITUS: site_banners / site_events di proyek Nara) -----
+    // Dulu rute ini membaca tabel CMS sendiri (cms_banners/cms_events)
+    // yang kosong — makanya panel menampilkan "Belum ada banner/event"
+    // padahal beranda situs sudah punya banner + event. Sekarang
+    // membaca/menulis tabel situs yang sama dengan yang dibaca beranda.
     // GET /sites/:slug/banners|events — daftar, urut sort_order lalu terbaru.
     if (
       method === "GET" && parts.length === 3 && parts[0] === "sites" &&
@@ -1478,12 +1522,13 @@ async function handle(req: Request): Promise<Response> {
     ) {
       const slug = parts[1];
       const kind = parts[2];
-      const table = kind === "banners" ? "cms_banners" : "cms_events";
-      const { status, data } = await cmsTableFetch(
-        `${table}?site_slug=eq.${
-          encodeURIComponent(slug)
-        }&select=*&order=sort_order.asc,created_at.desc`,
+      const table = kind === "banners" ? "site_banners" : "site_events";
+      const { status, data } = await proxyToSite(
+        slug,
+        table,
+        "select=*&order=sort_order.asc,created_at.asc,id.asc",
         "GET",
+        null,
       );
       if (status >= 400) {
         return json(req, status, {
@@ -1507,14 +1552,17 @@ async function handle(req: Request): Promise<Response> {
       const slug = parts[1];
       const kind = parts[2];
       const singular = kind === "banners" ? "banner" : "event";
-      const table = kind === "banners" ? "cms_banners" : "cms_events";
+      const table = kind === "banners" ? "site_banners" : "site_events";
       const body = await readJsonBody(req);
-      const parsed = parseBannerEventBody(body, true);
+      const parsed = parseBannerEventBody(body, true, kind);
       if ("error" in parsed) return err(req, 400, parsed.error);
-      const { status, data } = await cmsTableFetch(table, "POST", {
-        site_slug: slug,
-        ...parsed.data,
-      });
+      const { status, data } = await proxyToSite(
+        slug,
+        table,
+        "",
+        "POST",
+        parsed.data,
+      );
       if (status >= 400) {
         return json(req, status, {
           ok: false,
@@ -1545,18 +1593,17 @@ async function handle(req: Request): Promise<Response> {
       const kind = parts[2];
       const id = parts[3];
       const singular = kind === "banners" ? "banner" : "event";
-      const table = kind === "banners" ? "cms_banners" : "cms_events";
+      const table = kind === "banners" ? "site_banners" : "site_events";
       const body = await readJsonBody(req);
-      const parsed = parseBannerEventBody(body, false);
+      const parsed = parseBannerEventBody(body, false, kind);
       if ("error" in parsed) return err(req, 400, parsed.error);
       if (Object.keys(parsed.data).length === 0) {
         return err(req, 400, "Tidak ada field yang diubah.");
       }
-      parsed.data.updated_at = new Date().toISOString();
-      const { status, data } = await cmsTableFetch(
-        `${table}?site_slug=eq.${encodeURIComponent(slug)}&id=eq.${
-          encodeURIComponent(id)
-        }`,
+      const { status, data } = await proxyToSite(
+        slug,
+        table,
+        `id=eq.${encodeURIComponent(id)}`,
         "PATCH",
         parsed.data,
       );
@@ -1591,12 +1638,13 @@ async function handle(req: Request): Promise<Response> {
       const kind = parts[2];
       const id = parts[3];
       const singular = kind === "banners" ? "banner" : "event";
-      const table = kind === "banners" ? "cms_banners" : "cms_events";
-      const { status, data } = await cmsTableFetch(
-        `${table}?site_slug=eq.${encodeURIComponent(slug)}&id=eq.${
-          encodeURIComponent(id)
-        }`,
+      const table = kind === "banners" ? "site_banners" : "site_events";
+      const { status, data } = await proxyToSite(
+        slug,
+        table,
+        `id=eq.${encodeURIComponent(id)}`,
         "DELETE",
+        null,
       );
       if (status >= 400) {
         return json(req, status, {

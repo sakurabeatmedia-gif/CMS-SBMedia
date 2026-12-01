@@ -320,7 +320,7 @@ async function api(path, options) {
     }
     if (path === '/banners' || path === '/events') {
       const kind = path === '/banners' ? 'Banner' : 'Event';
-      const created = await call('/sites/' + slug + path, { method: 'POST', body: bannerPayload(opts.body || {}) });
+      const created = await call('/sites/' + slug + path, { method: 'POST', body: bannerPayload(Object.assign({ kind }, opts.body || {})) });
       const row = dataOf(created, kind === 'Banner' ? 'banner' : 'event') || created;
       return normBannerEvent(row, kind);
     }
@@ -362,7 +362,7 @@ async function api(path, options) {
     }
     if (path.startsWith('/banners/') || path.startsWith('/events/')) {
       const kind = path.startsWith('/banners/') ? 'Banner' : 'Event';
-      const updated = await call('/sites/' + slug + path, { method: 'PATCH', body: bannerPayload(opts.body || {}) });
+      const updated = await call('/sites/' + slug + path, { method: 'PATCH', body: bannerPayload(Object.assign({ kind }, opts.body || {})) });
       const row = dataOf(updated, kind === 'Banner' ? 'banner' : 'event') || updated;
       return normBannerEvent(row, kind);
     }
@@ -641,7 +641,15 @@ function normBannerEvent(row, kind) {
   return Object.assign({}, row, {
     kind: kind || row.kind || 'Banner',
     title: row.title || '',
-    description: row.description || row.target || '',
+    /* Tampilan daftar: banner pakai subtitle, event pakai body. */
+    description: row.description || row.subtitle || row.body || '',
+    subtitle: row.subtitle || '',
+    body: row.body || '',
+    badge: row.badge || '',
+    btn1_text: row.btn1_text || '',
+    btn1_target: row.btn1_target || 'tulis',
+    btn2_text: row.btn2_text || '',
+    btn2_target: row.btn2_target || 'event',
     target: row.description || row.target || '',
     image_url: row.image_url || '',
     link_url: row.link_url || '',
@@ -656,17 +664,29 @@ function normBannerEvent(row, kind) {
 
 /* Hanya field yang dikenal Edge Function yang dikirim saat POST/PATCH
    banner/event — jangan kirim field turunan (kind/target/active/until). */
+/* Payload banner/event untuk tabel SITUS (site_banners/site_events).
+   Banner: badge, subtitle, image_url, tombol 1-2 (teks + tujuan
+   halaman internal). Event: body — isi event tampil di halaman Event
+   DAN sebagai teks berjalan/ticker di beranda. */
 function bannerPayload(b) {
   const out = {};
   if (b.title != null) out.title = b.title;
-  if (b.description != null) out.description = b.description;
-  if (b.image_url != null) out.image_url = b.image_url;
-  if (b.link_url != null) out.link_url = b.link_url;
   if (b.sort_order != null) out.sort_order = Number(b.sort_order) || 0;
   if (b.is_active != null) out.is_active = !!b.is_active;
   else if (b.active != null) out.is_active = !!b.active;
-  if (b.starts_at) out.starts_at = b.starts_at;
-  if (b.ends_at) out.ends_at = b.ends_at;
+  if (b.kind === 'Event') {
+    if (b.body != null) out.body = b.body;
+    else if (b.description != null) out.description = b.description;
+  } else {
+    if (b.badge != null) out.badge = b.badge;
+    if (b.subtitle != null) out.subtitle = b.subtitle;
+    else if (b.description != null) out.description = b.description;
+    if (b.image_url != null) out.image_url = b.image_url;
+    if (b.btn1_text != null) out.btn1_text = b.btn1_text;
+    if (b.btn1_target != null) out.btn1_target = b.btn1_target;
+    if (b.btn2_text != null) out.btn2_text = b.btn2_text;
+    if (b.btn2_target != null) out.btn2_target = b.btn2_target;
+  }
   return out;
 }
 
@@ -2331,15 +2351,18 @@ async function renderBanners() {
   bannerCache = items;
   app.innerHTML = pageHead('Banner & Event', fmtNum(items.length) + ' banner/event terdaftar', '<button class="btn" id="btnAddBanner" type="button">Tambah Banner / Event</button>') +
     siteGuard() +
+    '<p class="muted">Banner tampil di beranda situs. Event yang aktif tampil di halaman Event dan sebagai teks berjalan (ticker) di beranda — judul + isi event ikut terbaca di ticker.</p>' +
     '<div class="card"><ul class="list">' + (items.length ? items.map((b) => {
       const dateRange = (b.starts_at || b.ends_at)
         ? 'Berlaku: ' + (b.starts_at ? escHtml(String(b.starts_at).slice(0, 10)) : '—') + ' – ' + (b.ends_at ? escHtml(String(b.ends_at).slice(0, 10)) : '—')
         : (b.until ? 'Sampai ' + escHtml(b.until) : '');
       return '<li><div class="list-body"><div class="list-title">' + escHtml(b.title) + ' ' +
-      '<span class="badge ' + (b.kind === 'Banner' ? 'badge-blue' : 'badge-amber') + '">' + escHtml(b.kind) + '</span></div>' +
+      '<span class="badge ' + (b.kind === 'Banner' ? 'badge-blue' : 'badge-amber') + '">' + escHtml(b.kind) + '</span>' +
+      (b.badge ? ' <span class="badge">' + escHtml(b.badge) + '</span>' : '') + '</div>' +
       (b.description ? '<div>' + escHtml(b.description) + '</div>' : '') +
       '<div class="list-meta">' + dateRange +
       (b.link_url ? ' · <a href="' + escHtml(b.link_url) + '" target="_blank" rel="noopener">Tautan</a>' : '') +
+      (b.kind === 'Banner' && (b.btn1_text || b.btn2_text) ? ' · Tombol: ' + escHtml([b.btn1_text, b.btn2_text].filter(Boolean).join(' / ')) : '') +
       ' · Urutan: ' + (b.sort_order || 0) + '</div></div>' +
       '<div class="list-actions">' +
       '<label class="switch" title="Aktif / nonaktif"><input type="checkbox" data-toggle-banner="' + b.id + '"' + (b.active ? ' checked' : '') + '><span class="slider"></span></label>' +
@@ -2387,44 +2410,74 @@ function toDatetimeLocal(v) {
   return s;
 }
 
+/* Form tambah/edit banner/event — field mengikuti jenisnya (kolom
+   tabel situs): banner = lencana + subjudul + gambar + 2 tombol;
+   event = isi (judul + isi tampil di halaman Event dan sebagai teks
+   berjalan/ticker di beranda). */
+const BANNER_TARGET_OPTIONS = ['beranda', 'jelajahi', 'peringkat', 'event', 'tulis', 'perpustakaan', 'akun'];
 function showBannerForm(item) {
   const isEdit = !!item;
+  const curKind = isEdit ? item.kind : 'Banner';
+  const targetOptions = (cur) => BANNER_TARGET_OPTIONS.map((t) =>
+    '<option value="' + t + '"' + (t === cur ? ' selected' : '') + '>' + t + '</option>').join('');
   openModal(isEdit ? 'Edit Banner / Event' : 'Tambah Banner / Event',
     '<form id="bannerForm">' +
-    '<div class="form-field"><label>Judul<input name="title" required value="' + escHtml(item ? item.title : '') + '" placeholder="cth. Promo Top Up Koin 2x"></label></div>' +
+    '<div class="form-field"><label>Judul<input name="title" required value="' + escHtml(item ? item.title : '') + '" placeholder="cth. Pemilihan Penulis Terbaik"></label></div>' +
     '<div class="form-grid">' +
-    '<div class="form-field"><label>Jenis<select name="kind"' + (isEdit ? ' disabled' : '') + '>' +
-    '<option' + (item && item.kind === 'Banner' ? ' selected' : '') + '>Banner</option>' +
-    '<option' + (item && item.kind === 'Event' ? ' selected' : '') + '>Event</option></select></label></div>' +
+    '<div class="form-field"><label>Jenis<select name="kind" id="bannerKindSelect"' + (isEdit ? ' disabled' : '') + '>' +
+    '<option' + (curKind === 'Banner' ? ' selected' : '') + '>Banner</option>' +
+    '<option' + (curKind === 'Event' ? ' selected' : '') + '>Event</option></select></label></div>' +
     '<div class="form-field"><label>Urutan tampil<input name="sort_order" type="number" min="0" step="1" value="' + (item ? (item.sort_order || 0) : 0) + '"></label></div>' +
     '</div>' +
-    '<div class="form-field"><label>Deskripsi<textarea name="description" rows="2" placeholder="cth. Bonus koin 2x untuk setiap top up.">' + escHtml(item ? item.description : '') + '</textarea></label></div>' +
-    '<div class="form-grid">' +
+    '<div data-kind-section="Banner">' +
+    '<div class="form-field"><label>Lencana (teks kecil di atas judul)<input name="badge" value="' + escHtml(item ? item.badge : '') + '" placeholder="cth. ★ EVENT UTAMA • SETIAP 3 BULAN"></label></div>' +
+    '<div class="form-field"><label>Subjudul<textarea name="subtitle" rows="2" placeholder="cth. Juara 1 Rp 5.000.000 + Kontrak Penerbitan SB_Media.">' + escHtml(item ? item.subtitle : '') + '</textarea></label></div>' +
     '<div class="form-field"><label>URL gambar<input name="image_url" type="url" value="' + escHtml(item ? item.image_url : '') + '" placeholder="https://…"></label></div>' +
-    '<div class="form-field"><label>URL tautan<input name="link_url" type="url" value="' + escHtml(item ? item.link_url : '') + '" placeholder="https://…"></label></div>' +
+    '<div class="form-grid">' +
+    '<div class="form-field"><label>Tombol 1 — teks<input name="btn1_text" value="' + escHtml(item ? item.btn1_text : '') + '" placeholder="cth. Ikut Event →"></label></div>' +
+    '<div class="form-field"><label>Tombol 1 — tujuan<select name="btn1_target">' + targetOptions(item ? item.btn1_target : 'tulis') + '</select></label></div>' +
     '</div>' +
     '<div class="form-grid">' +
-    '<div class="form-field"><label>Mulai<input name="starts_at" type="datetime-local" value="' + escHtml(item ? toDatetimeLocal(item.starts_at) : '') + '"></label></div>' +
-    '<div class="form-field"><label>Berakhir<input name="ends_at" type="datetime-local" value="' + escHtml(item ? toDatetimeLocal(item.ends_at) : '') + '"></label></div>' +
+    '<div class="form-field"><label>Tombol 2 — teks<input name="btn2_text" value="' + escHtml(item ? item.btn2_text : '') + '" placeholder="cth. Lihat Syarat"></label></div>' +
+    '<div class="form-field"><label>Tombol 2 — tujuan<select name="btn2_target">' + targetOptions(item ? item.btn2_target : 'event') + '</select></label></div>' +
+    '</div>' +
+    '</div>' +
+    '<div data-kind-section="Event">' +
+    '<div class="form-field"><label>Isi event<textarea name="description" rows="4" placeholder="cth. Periode: 1-31 Desember. Hadiah: Juara 1 Rp 5.000.000…">' + escHtml(item ? (item.body || item.description) : '') + '</textarea></label>' +
+    '<p class="muted">Isi event tampil di halaman Event dan sebagai teks berjalan (ticker) di beranda. Baris "Periode: ..." di isi ikut terbaca di ticker.</p></div>' +
     '</div>' +
     '<div class="form-field"><label><input name="is_active" type="checkbox"' + ((!item || item.active) ? ' checked' : '') + '> Aktif</label></div>' +
     (isEdit ? '<p class="muted">Jenis (Banner/Event) tidak bisa diubah setelah dibuat — hapus lalu buat baru bila perlu ganti jenis.</p>' : '') +
     '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelBanner">Batal</button>' +
     '<button type="submit" class="btn">' + (isEdit ? 'Simpan Perubahan' : 'Tambah') + '</button></div></form>');
+  const syncKind = () => {
+    const sel = document.querySelector('#bannerKindSelect');
+    const k = isEdit ? item.kind : (sel ? sel.value : 'Banner');
+    document.querySelectorAll('[data-kind-section]').forEach((el) => {
+      el.style.display = el.dataset.kindSection === k ? '' : 'none';
+    });
+  };
+  syncKind();
+  const kindSel = document.querySelector('#bannerKindSelect');
+  if (kindSel) kindSel.addEventListener('change', syncKind);
   $('#cancelBanner').addEventListener('click', closeModal);
   $('#bannerForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
     const kind = isEdit ? item.kind : fd.get('kind');
     const body = {
+      kind,
       title: fd.get('title'),
+      badge: fd.get('badge') || '',
+      subtitle: fd.get('subtitle') || '',
       description: fd.get('description') || '',
       image_url: fd.get('image_url') || '',
-      link_url: fd.get('link_url') || '',
+      btn1_text: fd.get('btn1_text') || '',
+      btn1_target: fd.get('btn1_target') || 'tulis',
+      btn2_text: fd.get('btn2_text') || '',
+      btn2_target: fd.get('btn2_target') || 'event',
       sort_order: Number(fd.get('sort_order')) || 0,
       is_active: fd.get('is_active') === 'on',
-      starts_at: fd.get('starts_at') || '',
-      ends_at: fd.get('ends_at') || '',
     };
     const base = kind === 'Event' ? '/events' : '/banners';
     try {
