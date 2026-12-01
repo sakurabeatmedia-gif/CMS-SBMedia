@@ -372,11 +372,25 @@ async function requireAdmin(
 interface SiteCredentials {
   url: string;
   anonKey: string;
+  /** Key service_role situs (opsional). Dipakai server-side saja bila ada,
+      supaya proxy bisa membaca tabel yang RLS-nya menutup akses anon
+      (mis. authors, contract_applications, reports, coin_transactions
+      di Nara Novel). Tidak pernah dikirim ke browser. */
+  serviceRoleKey?: string;
+}
+
+/** Key efektif untuk memanggil PostgREST situs: service_role bila ada,
+    anon bila tidak. */
+function siteEffectiveKey(creds: SiteCredentials): string {
+  return creds.serviceRoleKey ?? creds.anonKey;
 }
 
 /**
  * siteCredentials(slug): baca kredensial situs dari secrets server.
- * Slug "nara_novel" -> SITE_NARA_NOVEL_URL / SITE_NARA_NOVEL_ANON_KEY.
+ * Slug "nara_novel" -> SITE_NARA_NOVEL_URL / SITE_NARA_NOVEL_ANON_KEY,
+ * plus opsional SITE_NARA_NOVEL_SERVICE_ROLE_KEY (bila disetel, proxy
+ * memakai key itu agar bisa membaca tabel yang RLS-nya menutup anon;
+ * ketiadaannya BUKAN error).
  * Return { error: "unknown_site" } bila slug tidak dikenal formatnya,
  * atau { error: "missing_secret" } bila secret belum disetel.
  * Pesan 500-nya jujur: "kredensial situs belum disetel sebagai secret".
@@ -390,7 +404,14 @@ function siteCredentials(
   const url = getEnv(`${prefix}_URL`);
   const anonKey = getEnv(`${prefix}_ANON_KEY`);
   if (!url || !anonKey) return { error: "missing_secret" };
-  return { creds: { url: url.replace(/\/$/, ""), anonKey } };
+  const serviceRoleKey = getEnv(`${prefix}_SERVICE_ROLE_KEY`) || undefined;
+  return {
+    creds: {
+      url: url.replace(/\/$/, ""),
+      anonKey,
+      ...(serviceRoleKey ? { serviceRoleKey } : {}),
+    },
+  };
 }
 
 // ---------- akses PostgREST CMS sendiri (service_role) ----------
@@ -576,8 +597,14 @@ async function writeAudit(entry: {
 
 /**
  * proxyToSite: forward request ke PostgREST situs tujuan.
- * <site_url>/rest/v1/<table>?<queryString>, dengan apikey + Bearer anon key
- * situs itu (dari secret). Status + JSON dikembalikan apa adanya.
+ * <site_url>/rest/v1/<table>?<queryString>, dengan apikey + Bearer key
+ * situs itu (dari secret). Key yang dipakai adalah service_role bila
+ * secret SITE_<SLUG>_SERVICE_ROLE_KEY ada, anon bila tidak — RLS Nara
+ * Novel menutup akses anon untuk authors, contract_applications,
+ * reports, dan coin_transactions, jadi tanpa service_role halaman
+ * Penulis/Kontrak/Laporan/Koin tidak mendapat data nyata. Key hanya
+ * hidup sebagai secret Edge Function dan tidak pernah dikirim ke browser.
+ * Status + JSON dikembalikan apa adanya.
  * Jangan pernah memasukkan secret ke pesan error.
  */
 async function proxyToSite(
@@ -599,12 +626,13 @@ async function proxyToSite(
       },
     };
   }
-  const { url, anonKey } = found.creds;
+  const { url } = found.creds;
+  const key = siteEffectiveKey(found.creds);
   const qs = queryString ? `?${queryString}` : "";
   const target = `${url}/rest/v1/${table}${qs}`;
   const headers: Record<string, string> = {
-    apikey: anonKey,
-    Authorization: `Bearer ${anonKey}`,
+    apikey: key,
+    Authorization: `Bearer ${key}`,
     "Content-Type": "application/json",
   };
   if (method === "GET") headers["Prefer"] = "count=exact";
@@ -647,7 +675,8 @@ async function siteTableCount(
 ): Promise<number | null> {
   const found = siteCredentials(slug);
   if ("error" in found) return null;
-  const { url, anonKey } = found.creds;
+  const { url } = found.creds;
+  const key = siteEffectiveKey(found.creds);
   try {
     const res = await fetch(
       `${url}/rest/v1/${table}?select=id&limit=0${
@@ -655,8 +684,8 @@ async function siteTableCount(
       }`,
       {
         headers: {
-          apikey: anonKey,
-          Authorization: `Bearer ${anonKey}`,
+          apikey: key,
+          Authorization: `Bearer ${key}`,
           Prefer: "count=exact",
         },
       },
