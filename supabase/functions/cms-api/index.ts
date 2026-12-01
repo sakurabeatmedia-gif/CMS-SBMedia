@@ -545,6 +545,72 @@ async function normalizeCoinRows(
       for (const k of Object.keys(r)) present.add(k);
     }
   }
+  // Petakan ref_id berpola "<uuid novel>:<nomor bab>" (sumber: RPC
+  // unlock_chapter Nara, ref_id = novel_id || ':' || chapter_number)
+  // menjadi teks "Judul Novel · Bab N" lewat SATU lookup novels.
+  // ref_id tersimpan di DB TIDAK diubah — hanya kolom tampilan
+  // `detail` yang diganti. Bila novel tidak ketemu: "Buka bab N".
+  // Bila ref_id bukan pola itu, tampilkan label jenis dari source
+  // (bukan ref_id mentah) — kecuali admin_grant, yang ref_id-nya
+  // memang alasan pemberian dari admin (teks manusiawi).
+  const UUID_CHAPTER_RE =
+    /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(\d+)$/i;
+  const COIN_SOURCE_LABELS: Record<string, string> = {
+    unlock_chapter: "Buka bab",
+    mission_checkin: "Misi check-in",
+    mission_read: "Misi baca",
+    mission_like: "Misi like",
+    mission_comment: "Misi komentar",
+    referral: "Referral",
+    referral_reward: "Referral",
+    topup: "Top-up",
+    top_up: "Top-up",
+    admin_grant: "Pemberian admin",
+    contract: "Kontrak",
+    royalty: "Royalti",
+  };
+  try {
+    const parsed: {
+      row: Record<string, unknown>;
+      novelId: string;
+      n: string;
+    }[] = [];
+    for (const r of rows) {
+      const ref = String(r.ref_id ?? "").trim();
+      const m = UUID_CHAPTER_RE.exec(ref);
+      if (m) parsed.push({ row: r, novelId: m[1], n: m[2] });
+    }
+    const titles = new Map<string, string>();
+    if (parsed.length) {
+      const novelIds = [...new Set(parsed.map((p) => p.novelId))];
+      const res = await proxyToSite(
+        site,
+        "novels",
+        `select=id,title&id=in.(${novelIds.join(",")})`,
+        "GET",
+        null,
+      );
+      if (res.status < 400 && Array.isArray(res.data)) {
+        for (const n of res.data as Record<string, unknown>[]) {
+          titles.set(String(n.id), String(n.title ?? ""));
+        }
+      }
+    }
+    for (const p of parsed) {
+      const title = titles.get(p.novelId);
+      p.row.detail = title ? `${title} · Bab ${p.n}` : `Buka bab ${p.n}`;
+    }
+    for (const r of rows) {
+      if (parsed.some((p) => p.row === r)) continue;
+      // admin_grant: detail sudah = alasan admin (teks manusiawi).
+      if (String(r.source ?? "") === "admin_grant") continue;
+      const label = COIN_SOURCE_LABELS[String(r.source ?? "")] ??
+        String(r.source ?? "");
+      if (label) r.detail = label;
+    }
+  } catch (e) {
+    console.error("[cms-api] petakan detail koin gagal:", e);
+  }
   const missing = COIN_DISPLAY_COLUMNS.filter((c) => !present.has(c));
   if (missing.length) {
     console.log(
@@ -826,6 +892,236 @@ async function enrichContracts(
       e,
     );
     return withNulls(rows);
+  }
+}
+
+// ---------- RPC + agregasi situs ----------
+
+/** Panggil RPC PostgREST situs: POST <site_url>/rest/v1/rpc/<fn>. */
+async function siteRpc(
+  slug: string,
+  fn: string,
+  body: Record<string, unknown>,
+): Promise<{ status: number; data: unknown }> {
+  const found = siteCredentials(slug);
+  if ("error" in found) {
+    return {
+      status: found.error === "unknown_site" ? 404 : 500,
+      data: {
+        ok: false,
+        error: found.error === "unknown_site"
+          ? "Situs tidak dikenal."
+          : "Kredensial situs belum disetel sebagai secret.",
+      },
+    };
+  }
+  const { url } = found.creds;
+  const key = siteEffectiveKey(found.creds);
+  let res: Response;
+  try {
+    res = await fetch(`${url}/rest/v1/rpc/${fn}`, {
+      method: "POST",
+      headers: {
+        apikey: key,
+        Authorization: `Bearer ${key}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body ?? {}),
+    });
+  } catch (e) {
+    console.error("[cms-api] rpc gagal ke", slug, fn, e);
+    return {
+      status: 502,
+      data: { ok: false, error: "Gagal menghubungi Supabase situs." },
+    };
+  }
+  const text = await res.text();
+  let data: unknown;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = { raw: text };
+  }
+  return { status: res.status, data };
+}
+
+/**
+ * novelChapterCounts(slug): hitung bab per novel (SEMUA status —
+ * admin perlu melihat pending juga).
+ * Jalur utama: RPC Nara `novel_stats` (1 request, mengembalikan
+ * {novel_id, chapter_count, review_count, avg_rating} per novel;
+ * migrasi 2026-11-30, GRANT EXECUTE ke anon+authenticated).
+ * Fallback bila RPC gagal/tidak ada: paginasi chapters
+ * select=novel_id limit 1000 per halaman lalu hitung di Edge
+ * (~7 halaman untuk ~6656 bab).
+ * Kembalikan Map novel_id -> jumlah bab, atau null bila kedua jalur gagal.
+ */
+async function novelChapterCounts(
+  slug: string,
+): Promise<Map<string, number> | null> {
+  // (1) RPC novel_stats.
+  try {
+    const rpc = await siteRpc(slug, "novel_stats", {});
+    if (rpc.status < 400 && Array.isArray(rpc.data)) {
+      if (rpc.data.length > 0) {
+        const counts = new Map<string, number>();
+        for (const r of rpc.data as Record<string, unknown>[]) {
+          const id = String(r.novel_id ?? "");
+          if (id) counts.set(id, Number(r.chapter_count) || 0);
+        }
+        return counts;
+      }
+      // RPC ada tapi mengembalikan 0 baris — aneh bila novel ada;
+      // jangan percaya begitu saja, jatuh ke fallback REST.
+      console.log(
+        "[cms-api] novel_stats mengembalikan 0 baris, pakai fallback REST",
+      );
+    }
+  } catch (e) {
+    console.error("[cms-api] novel_stats gagal, pakai fallback REST:", e);
+  }
+  // (2) Fallback: paginasi chapters, hitung per novel_id di Edge.
+  // WAJIB order=id: paginasi offset tanpa ORDER BY tidak stabil.
+  try {
+    const counts = new Map<string, number>();
+    let offset = 0;
+    for (let page = 0; page < 50; page++) {
+      const res = await proxyToSite(
+        slug,
+        "chapters",
+        `select=novel_id&order=id&limit=1000&offset=${offset}`,
+        "GET",
+        null,
+      );
+      if (res.status >= 400 || !Array.isArray(res.data)) {
+        console.error(
+          "[cms-api] fallback hitung bab gagal:",
+          res.status,
+          res.data,
+        );
+        return null;
+      }
+      for (const r of res.data as Record<string, unknown>[]) {
+        const id = String(r.novel_id ?? "");
+        if (!id) continue;
+        counts.set(id, (counts.get(id) ?? 0) + 1);
+      }
+      if (res.data.length < 1000) break;
+      offset += 1000;
+    }
+    return counts;
+  } catch (e) {
+    console.error("[cms-api] fallback hitung bab gagal:", e);
+    return null;
+  }
+}
+
+/**
+ * isMissingColumnError: deteksi error PostgREST karena skema situs
+ * belum punya kolom/status yang diminta (migrasi belum dijalankan):
+ * PGRST204 (kolom tak dikenal), "column ... does not exist", atau
+ * pelanggaran CHECK constraint (mis. status 'suspended' belum ada di
+ * CHECK novels/chapters, kode Postgres 23514). Dipakai untuk menjawab
+ * 501 yang jujur. Pemanggil harus sudah memverifikasi barisnya ada,
+ * supaya 404 di sini berarti skema, bukan baris hilang.
+ */
+function isMissingColumnError(status: number, data: unknown): boolean {
+  if (status === 404) return true;
+  const msg = JSON.stringify(data ?? "");
+  return /PGRST204|column .* does not exist|violates check constraint|check constraint|23514/i
+    .test(msg);
+}
+
+/**
+ * renderActivityText(action, detail, targetType): render teks aktivitas
+ * yang terbaca manusiawi dari baris audit. Detail audit tetap mentah
+ * di DB — fungsi ini hanya merender untuk tampilan. Semua nilai diambil
+ * lewat String(...) dengan fallback aman; tidak pernah me-render
+ * "[object Object]".
+ */
+function renderActivityText(
+  action: string,
+  detail: unknown,
+  targetType: string | null,
+): string {
+  const d: Record<string, unknown> =
+    (detail && typeof detail === "object" && !Array.isArray(detail))
+      ? (detail as Record<string, unknown>)
+      : {};
+  const q = (v: unknown): string => {
+    const s = String(v ?? "").trim();
+    return s ? `"${s}"` : "";
+  };
+  const qt = (v: unknown): string => q(v) || '"tanpa judul"';
+  const person = (v: unknown): string => {
+    const s = String(v ?? "").trim();
+    return s ? `@${s}` : "tanpa nama";
+  };
+  const who = person(d.username ?? d.display_name ?? d.author_name);
+  const num = (v: unknown): number => Number(v) || 0;
+  const chNo = String(d.chapter_number ?? "?");
+  const reason = String(d.reason ?? "").trim();
+  const withReason = (base: string): string =>
+    reason ? `${base} (${reason})` : base;
+  const fields = (Array.isArray(d.fields) ? d.fields : [])
+    .map(String)
+    .filter((f) => f && f !== "updated_at");
+  const fieldsText = fields.length ? ` (field: ${fields.join(", ")})` : "";
+  switch (action) {
+    case "novel.delete":
+      return `Menghapus novel ${qt(d.title)} (${num(d.comments_deleted)} komentar, ${num(d.reports_deleted)} laporan dihapus)`;
+    case "novel.update":
+      return `Mengubah novel${fieldsText}`;
+    case "novel.suspend":
+      return withReason(`Menangguhkan novel ${qt(d.title)}`);
+    case "novel.unsuspend":
+      return `Membuka penangguhan novel ${qt(d.title)}`;
+    case "author.delete":
+      return `Menghapus penulis ${who} (${num(d.novels_kept)} novel dipertahankan)`;
+    case "author.block":
+      return withReason(`Memblokir penulis ${who}`);
+    case "author.unblock":
+      return `Membuka blokir penulis ${who}`;
+    case "coins.grant": {
+      const cur = String(d.currency ?? "koin").trim() || "koin";
+      return withReason(`Memberi ${num(d.amount)} ${cur} ke ${who}`);
+    }
+    case "chapter.delete":
+      return `Menghapus bab ${chNo} ${q(d.title)} dari novel ${qt(d.novel_title)}`;
+    case "chapter.suspend":
+      return withReason(
+        `Menangguhkan bab ${chNo} ${q(d.title)} (novel ${qt(d.novel_title)})`,
+      );
+    case "chapter.unsuspend":
+      return `Membuka penangguhan bab ${chNo} ${q(d.title)} (novel ${qt(d.novel_title)})`;
+    case "contract.approved":
+      return "Menyetujui kontrak";
+    case "contract.rejected":
+      return "Menolak kontrak";
+    case "chat.delete":
+      return "Menghapus pesan chat";
+    case "chat.mute":
+      return `Membisukan pengguna selama ${num(d.hours)} jam`;
+    case "report.resolve":
+      return "Menyelesaikan laporan";
+    case "report.reject":
+      return "Menolak laporan";
+    case "banner.create":
+      return `Menambah banner ${q(d.title)}`;
+    case "banner.update":
+      return `Mengubah banner${fieldsText}`;
+    case "banner.delete":
+      return `Menghapus banner ${q(d.title)}`;
+    case "event.create":
+      return `Menambah event ${q(d.title)}`;
+    case "event.update":
+      return `Mengubah event${fieldsText}`;
+    case "event.delete":
+      return `Menghapus event ${q(d.title)}`;
+    case "site.create":
+      return `Menambah situs ${q(d.name)}`;
+    default:
+      return targetType ? `${action} (${targetType})` : action;
   }
 }
 
@@ -1118,6 +1414,13 @@ async function handle(req: Request): Promise<Response> {
         entity: r.target_type ?? null,
         entity_id: r.target_id ?? null,
         detail: r.detail ?? {},
+        // Teks terbaca manusiawi, dirender dari detail mentah —
+        // detail tersimpan TIDAK diubah (audit harus tetap mentah).
+        text: renderActivityText(
+          String(r.action ?? ""),
+          r.detail ?? {},
+          r.target_type != null ? String(r.target_type) : null,
+        ),
         created_at: r.created_at ?? null,
       }));
       return json(req, 200, { ok: true, activity });
@@ -1362,6 +1665,22 @@ async function handle(req: Request): Promise<Response> {
         );
         return json(req, status, { ok: true, data: coinRows, warnings });
       }
+      // novels: tempel chapter_count per novel (SEMUA status bab).
+      // RPC novel_stats = 1 request; fallback = paginasi chapters.
+      // read_count sudah ada di baris novels — dipertahankan apa adanya.
+      // Bila kedua jalur hitung gagal, chapter_count = null (frontend
+      // tampilkan '-'), jangan 0 yang menyesatkan.
+      if (table === "novels") {
+        const counts = await novelChapterCounts(slug);
+        const enriched = rows.map((n) => {
+          const id = String(n.id ?? "");
+          return {
+            ...n,
+            chapter_count: counts && id ? (counts.get(id) ?? 0) : null,
+          };
+        });
+        return json(req, status, { ok: true, data: enriched });
+      }
       return json(req, status, { ok: status < 400, data });
     }
 
@@ -1496,8 +1815,11 @@ async function handle(req: Request): Promise<Response> {
 
     // ----- PATCH /sites/:slug/novels/:id — edit novel -----
     // Field yang diizinkan: title (string tak kosong), synopsis, genre,
-    // status (pending/approved/rejected/draft), novel_status
-    // (Berlanjut/Tamat), is_premium (bool), is_mature (bool).
+    // status (pending/approved/rejected/draft/suspended), novel_status
+    // (Berlanjut/Tamat), is_premium (bool), is_mature (bool),
+    // suspended_reason, suspended_at. UI tetap memakai rute suspend
+    // khusus (alasan wajib + audit alasan tidak bisa ditegakkan lewat
+    // PATCH generik ini).
     // Field lain diabaikan. Body kosong/tanpa field valid -> 400.
     if (
       method === "PATCH" && parts.length === 4 && parts[0] === "sites" &&
@@ -1520,14 +1842,34 @@ async function handle(req: Request): Promise<Response> {
       }
       if (body.status !== undefined) {
         const st = String(body.status ?? "").trim();
-        if (!["pending", "approved", "rejected", "draft"].includes(st)) {
+        if (
+          !["pending", "approved", "rejected", "draft", "suspended"].includes(
+            st,
+          )
+        ) {
           return err(
             req,
             400,
-            "status harus pending, approved, rejected, atau draft.",
+            "status harus pending, approved, rejected, draft, atau suspended.",
           );
         }
         patch.status = st;
+      }
+      if (body.suspended_reason !== undefined) {
+        const sr = String(body.suspended_reason ?? "").trim();
+        patch.suspended_reason = sr || null;
+      }
+      if (body.suspended_at !== undefined) {
+        const v = String(body.suspended_at ?? "").trim();
+        if (!v) {
+          patch.suspended_at = null;
+        } else {
+          const d = new Date(v);
+          if (Number.isNaN(d.getTime())) {
+            return err(req, 400, "suspended_at bukan tanggal valid.");
+          }
+          patch.suspended_at = d.toISOString();
+        }
       }
       if (body.novel_status !== undefined) {
         const ns = String(body.novel_status ?? "").trim();
@@ -1589,6 +1931,410 @@ async function handle(req: Request): Promise<Response> {
         detail: { fields: Object.keys(patch) },
       });
       return json(req, 200, { ok: true, novel });
+    }
+
+    // ----- GET /sites/:slug/novels/:id/chapters — daftar bab novel -----
+    // Tanpa `content` di daftar (ikuti pola Nara ?parts=meta); isi bab
+    // hanya di rute satu bab. TANPA filter status (admin lihat semua
+    // status; service-role lolos RLS).
+    if (
+      method === "GET" && parts.length === 5 && parts[0] === "sites" &&
+      parts[2] === "novels" && parts[4] === "chapters"
+    ) {
+      const slug = parts[1];
+      const id = parts[3];
+      const found = await proxyToSite(
+        slug,
+        "novels",
+        `select=id,title&id=eq.${encodeURIComponent(id)}`,
+        "GET",
+        null,
+      );
+      if (found.status >= 400) {
+        return found.status === 404
+          ? err(req, 404, "Novel tidak ditemukan.")
+          : json(req, found.status, {
+            ok: false,
+            error: "Gagal memeriksa novel.",
+            data: found.data,
+          });
+      }
+      const novelRow = (Array.isArray(found.data) ? found.data[0] : undefined) as
+        | Record<string, unknown>
+        | undefined;
+      if (!novelRow) return err(req, 404, "Novel tidak ditemukan.");
+      const { status, data } = await proxyToSite(
+        slug,
+        "chapters",
+        `select=id,chapter_number,title,coin_price,status,created_at&novel_id=eq.${
+          encodeURIComponent(id)
+        }&order=chapter_number.asc&limit=1000`,
+        "GET",
+        null,
+      );
+      if (status >= 400) {
+        return json(req, status, {
+          ok: false,
+          error: "Gagal membaca daftar bab.",
+          data,
+        });
+      }
+      return json(req, 200, {
+        ok: true,
+        novel: { id: novelRow.id, title: novelRow.title ?? "" },
+        chapters: Array.isArray(data) ? data : [],
+      });
+    }
+
+    // ----- GET /sites/:slug/novels/:id/chapters/:chapterId — satu bab lengkap -----
+    // Termasuk `content` (isi bab). Tanpa audit (baca saja).
+    if (
+      method === "GET" && parts.length === 6 && parts[0] === "sites" &&
+      parts[2] === "novels" && parts[4] === "chapters"
+    ) {
+      const slug = parts[1];
+      const id = parts[3];
+      const chapterId = parts[5];
+      const found = await proxyToSite(
+        slug,
+        "novels",
+        `select=id,title&id=eq.${encodeURIComponent(id)}`,
+        "GET",
+        null,
+      );
+      if (found.status >= 400) {
+        return found.status === 404
+          ? err(req, 404, "Novel tidak ditemukan.")
+          : json(req, found.status, {
+            ok: false,
+            error: "Gagal memeriksa novel.",
+            data: found.data,
+          });
+      }
+      if (!Array.isArray(found.data) || found.data.length === 0) {
+        return err(req, 404, "Novel tidak ditemukan.");
+      }
+      const { status, data } = await proxyToSite(
+        slug,
+        "chapters",
+        `select=id,novel_id,chapter_number,title,content,coin_price,status,created_at&novel_id=eq.${
+          encodeURIComponent(id)
+        }&id=eq.${encodeURIComponent(chapterId)}&limit=1`,
+        "GET",
+        null,
+      );
+      if (status >= 400) {
+        return json(req, status, {
+          ok: false,
+          error: "Gagal membaca bab.",
+          data,
+        });
+      }
+      const chapter = (Array.isArray(data) ? data[0] : undefined) as
+        | Record<string, unknown>
+        | undefined;
+      if (!chapter) return err(req, 404, "Bab tidak ditemukan.");
+      return json(req, 200, { ok: true, chapter });
+    }
+
+    // ----- DELETE /sites/:slug/novels/:id/chapters/:chapterId — hapus bab -----
+    // Hapus bab TIDAK menggeser chapter_number bab lain.
+    // chapter_unlocks / author_royalties merujuk chapter_number (bukan
+    // FK), jadi tidak ada anak manual yang perlu dihapus — dicatat di
+    // audit saja.
+    if (
+      method === "DELETE" && parts.length === 6 && parts[0] === "sites" &&
+      parts[2] === "novels" && parts[4] === "chapters"
+    ) {
+      const slug = parts[1];
+      const id = parts[3];
+      const chapterId = parts[5];
+      // (a) Bab harus ada + milik novel ini.
+      const found = await proxyToSite(
+        slug,
+        "chapters",
+        `select=id,novel_id,chapter_number,title&novel_id=eq.${
+          encodeURIComponent(id)
+        }&id=eq.${encodeURIComponent(chapterId)}&limit=1`,
+        "GET",
+        null,
+      );
+      if (found.status >= 400) {
+        return found.status === 404
+          ? err(req, 404, "Bab tidak ditemukan.")
+          : json(req, found.status, {
+            ok: false,
+            error: "Gagal memeriksa bab.",
+            data: found.data,
+          });
+      }
+      const chapterRow = (Array.isArray(found.data) ? found.data[0] : undefined) as
+        | Record<string, unknown>
+        | undefined;
+      if (!chapterRow) return err(req, 404, "Bab tidak ditemukan.");
+      const novelId = String(chapterRow.novel_id ?? "");
+      let novelTitle = "";
+      const novelRes = await proxyToSite(
+        slug,
+        "novels",
+        `select=id,title&id=eq.${encodeURIComponent(novelId)}`,
+        "GET",
+        null,
+      );
+      if (Array.isArray(novelRes.data) && novelRes.data[0]) {
+        novelTitle = String(
+          (novelRes.data[0] as Record<string, unknown>).title ?? "",
+        );
+      }
+      // (b) Hapus bab.
+      const del = await proxyToSite(
+        slug,
+        "chapters",
+        `id=eq.${encodeURIComponent(chapterId)}`,
+        "DELETE",
+        null,
+      );
+      if (del.status >= 400) {
+        return json(req, del.status, {
+          ok: false,
+          error: "Gagal menghapus bab.",
+          data: del.data,
+        });
+      }
+      // (c) Audit + respons.
+      await writeAudit({
+        admin_email: admin.email,
+        action: "chapter.delete",
+        site_slug: slug,
+        target_type: "chapter",
+        target_id: chapterId,
+        detail: {
+          novel_id: novelId,
+          novel_title: novelTitle,
+          chapter_number: chapterRow.chapter_number ?? null,
+          title: String(chapterRow.title ?? ""),
+        },
+      });
+      return json(req, 200, {
+        ok: true,
+        deleted: chapterId,
+        title: String(chapterRow.title ?? ""),
+      });
+    }
+
+    // ----- POST /sites/:slug/novels/:id/suspend | /unsuspend — tangguhkan/buka novel -----
+    // Kolom di tabel novels (migrasi Nara): status 'suspended' +
+    // suspended_reason text + suspended_at timestamptz. Bila migrasi
+    // belum dijalankan, PATCH gagal dan dijawab 501 yang jujur —
+    // jangan klaim sukses. Unsuspend mengembalikan status ke 'approved';
+    // status sebelumnya tidak disimpan di novel — dicatat di audit.
+    if (
+      method === "POST" && parts.length === 5 && parts[0] === "sites" &&
+      parts[2] === "novels" &&
+      (parts[4] === "suspend" || parts[4] === "unsuspend")
+    ) {
+      const slug = parts[1];
+      const id = parts[3];
+      const isSuspend = parts[4] === "suspend";
+      // (a) Novel harus ada.
+      const found = await proxyToSite(
+        slug,
+        "novels",
+        `select=id,title,status&id=eq.${encodeURIComponent(id)}`,
+        "GET",
+        null,
+      );
+      if (found.status >= 400) {
+        return found.status === 404
+          ? err(req, 404, "Novel tidak ditemukan.")
+          : json(req, found.status, {
+            ok: false,
+            error: "Gagal memeriksa novel.",
+            data: found.data,
+          });
+      }
+      const novelRow = (Array.isArray(found.data) ? found.data[0] : undefined) as
+        | Record<string, unknown>
+        | undefined;
+      if (!novelRow) return err(req, 404, "Novel tidak ditemukan.");
+      const title = String(novelRow.title ?? "");
+      const previousStatus = String(novelRow.status ?? "");
+      // (b) Alasan wajib untuk suspend.
+      let reason = "";
+      if (isSuspend) {
+        const body = await readJsonBody(req);
+        reason = String(body.reason ?? "").trim();
+        if (!reason) {
+          return err(req, 400, "Alasan penangguhan wajib diisi.");
+        }
+      }
+      // (c) PATCH status penangguhan.
+      const patch = isSuspend
+        ? {
+          status: "suspended",
+          suspended_reason: reason,
+          suspended_at: new Date().toISOString(),
+        }
+        : { status: "approved", suspended_reason: null, suspended_at: null };
+      const upd = await proxyToSite(
+        slug,
+        "novels",
+        `id=eq.${encodeURIComponent(id)}`,
+        "PATCH",
+        patch,
+      );
+      if (upd.status >= 400) {
+        if (isMissingColumnError(upd.status, upd.data)) {
+          return err(
+            req,
+            501,
+            "Fitur penangguhan novel belum tersedia di situs ini (kolom suspended_reason / status 'suspended' belum ada di tabel novels — migrasi belum dijalankan).",
+          );
+        }
+        return json(req, upd.status, {
+          ok: false,
+          error: isSuspend
+            ? "Gagal menangguhkan novel."
+            : "Gagal membuka penangguhan novel.",
+          data: upd.data,
+        });
+      }
+      const novel = (Array.isArray(upd.data) ? upd.data[0] : upd.data) as
+        | Record<string, unknown>
+        | undefined;
+      // (d) Audit + respons.
+      await writeAudit({
+        admin_email: admin.email,
+        action: isSuspend ? "novel.suspend" : "novel.unsuspend",
+        site_slug: slug,
+        target_type: "novel",
+        target_id: id,
+        detail: isSuspend
+          ? { title, reason, previous_status: previousStatus }
+          : { title, previous_status: previousStatus },
+      });
+      return json(req, 200, { ok: true, novel: novel ?? novelRow });
+    }
+
+    // ----- POST /sites/:slug/novels/:id/chapters/:chapterId/suspend | /unsuspend -----
+    // Pola sama seperti suspend novel: kolom chapters (migrasi Nara):
+    // status 'suspended' + suspended_reason + suspended_at. Bila
+    // migrasi belum dijalankan, jawab 501 yang jujur.
+    if (
+      method === "POST" && parts.length === 7 && parts[0] === "sites" &&
+      parts[2] === "novels" && parts[4] === "chapters" &&
+      (parts[6] === "suspend" || parts[6] === "unsuspend")
+    ) {
+      const slug = parts[1];
+      const id = parts[3];
+      const chapterId = parts[5];
+      const isSuspend = parts[6] === "suspend";
+      // (a) Bab harus ada + milik novel ini.
+      const found = await proxyToSite(
+        slug,
+        "chapters",
+        `select=id,novel_id,chapter_number,title,status&novel_id=eq.${
+          encodeURIComponent(id)
+        }&id=eq.${encodeURIComponent(chapterId)}&limit=1`,
+        "GET",
+        null,
+      );
+      if (found.status >= 400) {
+        return found.status === 404
+          ? err(req, 404, "Bab tidak ditemukan.")
+          : json(req, found.status, {
+            ok: false,
+            error: "Gagal memeriksa bab.",
+            data: found.data,
+          });
+      }
+      const chapterRow = (Array.isArray(found.data) ? found.data[0] : undefined) as
+        | Record<string, unknown>
+        | undefined;
+      if (!chapterRow) return err(req, 404, "Bab tidak ditemukan.");
+      const novelId = String(chapterRow.novel_id ?? "");
+      const previousStatus = String(chapterRow.status ?? "");
+      let novelTitle = "";
+      const novelRes = await proxyToSite(
+        slug,
+        "novels",
+        `select=id,title&id=eq.${encodeURIComponent(novelId)}`,
+        "GET",
+        null,
+      );
+      if (Array.isArray(novelRes.data) && novelRes.data[0]) {
+        novelTitle = String(
+          (novelRes.data[0] as Record<string, unknown>).title ?? "",
+        );
+      }
+      // (b) Alasan wajib untuk suspend.
+      let reason = "";
+      if (isSuspend) {
+        const body = await readJsonBody(req);
+        reason = String(body.reason ?? "").trim();
+        if (!reason) {
+          return err(req, 400, "Alasan penangguhan wajib diisi.");
+        }
+      }
+      // (c) PATCH status penangguhan.
+      const patch = isSuspend
+        ? {
+          status: "suspended",
+          suspended_reason: reason,
+          suspended_at: new Date().toISOString(),
+        }
+        : { status: "approved", suspended_reason: null, suspended_at: null };
+      const upd = await proxyToSite(
+        slug,
+        "chapters",
+        `id=eq.${encodeURIComponent(chapterId)}`,
+        "PATCH",
+        patch,
+      );
+      if (upd.status >= 400) {
+        if (isMissingColumnError(upd.status, upd.data)) {
+          return err(
+            req,
+            501,
+            "Fitur penangguhan bab belum tersedia di situs ini (kolom suspended_reason / status 'suspended' belum ada di tabel chapters — migrasi belum dijalankan).",
+          );
+        }
+        return json(req, upd.status, {
+          ok: false,
+          error: isSuspend
+            ? "Gagal menangguhkan bab."
+            : "Gagal membuka penangguhan bab.",
+          data: upd.data,
+        });
+      }
+      const chapter = (Array.isArray(upd.data) ? upd.data[0] : upd.data) as
+        | Record<string, unknown>
+        | undefined;
+      // (d) Audit + respons.
+      await writeAudit({
+        admin_email: admin.email,
+        action: isSuspend ? "chapter.suspend" : "chapter.unsuspend",
+        site_slug: slug,
+        target_type: "chapter",
+        target_id: chapterId,
+        detail: isSuspend
+          ? {
+            novel_id: novelId,
+            novel_title: novelTitle,
+            chapter_number: chapterRow.chapter_number ?? null,
+            title: String(chapterRow.title ?? ""),
+            reason,
+            previous_status: previousStatus,
+          }
+          : {
+            novel_id: novelId,
+            novel_title: novelTitle,
+            chapter_number: chapterRow.chapter_number ?? null,
+            title: String(chapterRow.title ?? ""),
+            previous_status: previousStatus,
+          },
+      });
+      return json(req, 200, { ok: true, chapter: chapter ?? chapterRow });
     }
 
     // ----- DELETE /sites/:slug/authors/:id — hapus penulis -----
@@ -1812,11 +2558,12 @@ async function handle(req: Request): Promise<Response> {
       if (currency !== "koin" && currency !== "diamond") {
         return err(req, 400, "currency harus 'koin' atau 'diamond'.");
       }
-      // (a) Penulis harus ada.
+      // (a) Penulis harus ada (ambil username/display_name untuk audit,
+      // supaya teks aktivitas bisa menampilkan nama, bukan UUID).
       const found = await proxyToSite(
         slug,
         "authors",
-        `select=id&id=eq.${encodeURIComponent(authorId)}`,
+        `select=id,username,display_name&id=eq.${encodeURIComponent(authorId)}`,
         "GET",
         null,
       );
@@ -1832,6 +2579,9 @@ async function handle(req: Request): Promise<Response> {
       if (!Array.isArray(found.data) || found.data.length === 0) {
         return err(req, 404, "Penulis tidak ditemukan.");
       }
+      const grantAuthor = found.data[0] as Record<string, unknown>;
+      const grantUsername = String(grantAuthor.username ?? "");
+      const grantDisplayName = String(grantAuthor.display_name ?? "");
       // (b) Baca dompet; buat bila belum ada, tambah bila sudah ada.
       const walletRes = await proxyToSite(
         slug,
@@ -1932,7 +2682,14 @@ async function handle(req: Request): Promise<Response> {
         site_slug: slug,
         target_type: "coin_wallet",
         target_id: authorId,
-        detail: { author_id: authorId, amount, currency, reason },
+        detail: {
+          author_id: authorId,
+          username: grantUsername,
+          display_name: grantDisplayName,
+          amount,
+          currency,
+          reason,
+        },
       });
       return json(req, 200, {
         ok: true,
