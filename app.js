@@ -58,6 +58,20 @@ function displayUserName(v) {
   return isUuid(s) ? '@' + s.slice(0, 8) + '…' : s;
 }
 
+/* ID pendek akun: 8 karakter pertama UUID id penulis (authors.id,
+   PK UUID; di tabel lain disebut author_id). Username dijamin unik
+   di DB (UNIQUE constraint), tapi nama tampilan bisa kembar — ID
+   pendek inilah yang membedakan dua akun bernama sama, walau tanpa
+   foto. Tampil sebagai "ID 9be4e8ac". */
+function shortId(v) {
+  const s = String(v == null ? '' : v).trim();
+  return s ? s.slice(0, 8) : '';
+}
+function shortIdLabel(v) {
+  const s = shortId(v);
+  return s ? 'ID ' + s : '';
+}
+
 /* Foto profil asli penulis (Nara: authors.avatar_url, migrasi
    2026-11-29-profile-photos.sql). Nilainya URL absolut https
    (upload-cover / foto Google); pola validasi sama dengan
@@ -1410,7 +1424,8 @@ async function renderAuthors() {
       const stats = authorNovelStats(a, novels);
       const novelCount = a.novels > 0 ? a.novels : stats.novels;
       const totalReads = a.reads > 0 ? a.reads : stats.reads;
-      return '<tr><td><span class="author-cell">' + avatarHtml(a, 32) + '<strong>' + escHtml(a.name) + '</strong></span>' +
+      return '<tr><td><span class="author-cell">' + avatarHtml(a, 32) + '<span class="author-name-id"><strong>' + escHtml(a.name) + '</strong>' +
+      (shortId(a.id) ? '<small class="short-id">' + escHtml(shortIdLabel(a.id)) + '</small>' : '') + '</span></span>' +
       (a.is_banned ? ' <span class="badge badge-red">Diblokir</span>' : '') + '</td><td>@' + escHtml(a.username) + '</td>' +
       '<td class="num">' + novelCount + '</td><td class="num">' + fmtNum(totalReads) + '</td>' +
       '<td>' + statusBadge(a.label) + '</td>' +
@@ -1749,7 +1764,9 @@ async function renderCoins() {
     const query = String(q || '').toLowerCase();
     return grantAuthors.filter((a) => {
       if (!query) return true;
-      const hay = [a.display_name, a.name, a.username, a.email].filter(Boolean).join(' ').toLowerCase();
+      /* ID juga bisa diketik untuk mencari (a.id = UUID penulis):
+         berguna bila ada dua akun bernama sama. */
+      const hay = [a.display_name, a.name, a.username, a.email, a.id].filter(Boolean).join(' ').toLowerCase();
       return hay.includes(query);
     });
   };
@@ -1766,11 +1783,11 @@ async function renderCoins() {
     openModal('Konfirmasi Beri Koin',
       '<div class="grant-confirm">' + avatarHtml(a, 72) +
       '<div><strong style="font-size:17px">' + escHtml(a.name || g.authorId) + '</strong><br>' +
-      '<span class="muted">' + (a.username ? '@' + escHtml(a.username) : '') + (a.email ? ' · ' + escHtml(a.email) : '') + '</span></div></div>' +
+      '<span class="muted">' + (a.username ? '@' + escHtml(a.username) : '') + (a.email ? ' · ' + escHtml(a.email) : '') + (g.authorId ? ' · ' + escHtml(shortIdLabel(g.authorId)) : '') + '</span></div></div>' +
       '<p>Saldo saat ini: <strong>' + escHtml(balanceLine) + '</strong></p>' +
       '<p>Akan diberikan: <strong>' + fmtNum(g.amount) + ' ' + escHtml(g.currency) + '</strong></p>' +
       '<p>Alasan: <strong>' + escHtml(g.reason) + '</strong></p>' +
-      '<p class="muted">Pastikan foto, nama, dan saldo di atas adalah orang yang benar. Pemberian tercatat di riwayat transaksi dan audit.</p>' +
+      '<p class="muted">Pastikan foto, nama, ID, dan saldo di atas adalah orang yang benar. Pemberian tercatat di riwayat transaksi dan audit.</p>' +
       '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelGrantConfirm">Batal / Ganti penerima</button>' +
       '<button type="button" class="btn" id="confirmGrant">Ya, Beri Koin</button></div>');
     $('#cancelGrantConfirm').addEventListener('click', closeModal);
@@ -1853,7 +1870,12 @@ async function renderCoins() {
       ? '<div class="table-wrap"><table><thead><tr><th>Tanggal</th><th>Pengguna</th><th>Jenis</th><th>Detail</th><th class="num">Jumlah</th></tr></thead><tbody>' +
         txs.map((t) => {
           const userLabel = displayUserName(t.user);
-          return '<tr><td>' + escHtml(t.date) + '</td><td>' + (userLabel === '-' ? '-' : '@' + escHtml(userLabel)) + '</td><td>' + escHtml(t.type) + '</td>' +
+          /* ID pendek hanya bila nama berhasil diurai: bila user
+             masih UUID mentah, displayUserName sudah menampilkan
+             '@' + 8 karakter pertama — jangan tampil ganda. */
+          const uid = (t.author_id && String(t.user) !== String(t.author_id)) ? shortIdLabel(t.author_id) : '';
+          return '<tr><td>' + escHtml(t.date) + '</td><td>' + (userLabel === '-' ? '-' : '@' + escHtml(userLabel)) +
+          (uid ? '<br><small class="muted short-id">' + escHtml(uid) + '</small>' : '') + '</td><td>' + escHtml(t.type) + '</td>' +
           '<td>' + escHtml(txDetail(t)) + '</td><td class="num">' + escHtml(t.amount) + '</td></tr>';
         }).join('') +
         '</tbody></table></div>'
@@ -1877,6 +1899,7 @@ async function renderCoins() {
           '<span class="grant-result-meta"><strong>' + escHtml(a.name || '-') +
           (a.is_banned ? ' <span class="badge badge-red">Diblokir</span>' : '') + '</strong>' +
           '<small>' + (a.username ? '@' + escHtml(a.username) : '') + (a.email ? ' · ' + escHtml(a.email) : '') + '</small>' +
+          (shortId(a.id) ? '<small class="short-id">' + escHtml(shortIdLabel(a.id)) + '</small>' : '') +
           (w ? '<small>Saldo: ' + fmtNum(Number(w.balance) || 0) + ' koin · ' + fmtNum(Number(w.diamond_balance) || 0) + ' diamond</small>' : '') +
           '</span></button>';
       }).join('') : '<p class="empty">Tidak ada penulis yang cocok.</p>';
@@ -1886,7 +1909,8 @@ async function renderCoins() {
       selBox.innerHTML = selAuthor
         ? '<div class="grant-selected">' + avatarHtml(selAuthor, 40) +
           '<span class="grant-result-meta"><strong>Penerima: ' + escHtml(selAuthor.name || '-') + '</strong>' +
-          '<small>' + (selAuthor.username ? '@' + escHtml(selAuthor.username) : '') + (selAuthor.email ? ' · ' + escHtml(selAuthor.email) : '') + '</small></span></div>'
+          '<small>' + (selAuthor.username ? '@' + escHtml(selAuthor.username) : '') + (selAuthor.email ? ' · ' + escHtml(selAuthor.email) : '') + '</small>' +
+          (shortId(selAuthor.id) ? '<small class="short-id">' + escHtml(shortIdLabel(selAuthor.id)) + '</small>' : '') + '</span></div>'
         : '<p class="muted">Belum ada penerima dipilih — ketik nama lalu klik salah satu hasil.</p>';
       $('#grantAuthorId').value = selectedGrantAuthorId || '';
     };
