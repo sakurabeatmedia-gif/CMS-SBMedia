@@ -25,9 +25,11 @@
 
 const ADMIN_EMAIL_DEFAULT = "dewikarina036@gmail.com";
 
-// Origin yang diizinkan CORS. Produksi: https://cms.sbmedia.my.id.
+// Origin yang diizinkan CORS. Produksi: https://panel-acak.sbmedia.my.id
+// (cms.sbmedia.my.id lama tetap diizinkan).
 // localhost/127.0.0.1:8000 hanya untuk demo lokal.
 const ALLOWED_ORIGINS = new Set([
+  "https://panel-acak.sbmedia.my.id",
   "https://cms.sbmedia.my.id",
   "http://localhost:8000",
   "http://127.0.0.1:8000",
@@ -49,7 +51,7 @@ function corsHeaders(req: Request): Record<string, string> {
   const origin = req.headers.get("origin") ?? "";
   const allow = ALLOWED_ORIGINS.has(origin)
     ? origin
-    : "https://cms.sbmedia.my.id";
+    : "https://panel-acak.sbmedia.my.id";
   return {
     "Access-Control-Allow-Origin": allow,
     "Access-Control-Allow-Headers":
@@ -198,15 +200,16 @@ async function verifyCmsSession(token: string): Promise<string | null> {
 // harus terverifikasi). Bedanya: CMS hanya menerima SATU email admin
 // (ADMIN_EMAIL); akun Google lain ditolak 403, dan sesi yang dibuat
 // adalah token "cms_..." (bukan "sess_...").
-// Redirect URI default: https://cms.sbmedia.my.id/auth/callback —
-// halaman statis itu memanggil GET /auth/google/callback?code=...&state=...
-// di Edge Function ini, lalu menyimpan token JSON yang dikembalikan.
-// Secrets GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET / GOOGLE_REDIRECT_URI
-// hanya dibaca dari Deno.env; TIDAK ADA nilai secret di file ini.
+// Redirect URI default: https://panel-acak.sbmedia.my.id/ —
+// Google mengembalikan ?code=...&state=... ke root, dan index.html
+// yang menangani callback itu (tidak ada halaman statis /auth/callback
+// di repo). Secrets GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET /
+// GOOGLE_REDIRECT_URI hanya dibaca dari Deno.env; TIDAK ADA nilai
+// secret di file ini.
 
 function googleRedirectUri(): string {
   return getEnv("GOOGLE_REDIRECT_URI") ||
-    "https://cms.sbmedia.my.id/auth/callback";
+    "https://panel-acak.sbmedia.my.id/";
 }
 
 function googleAuthUrl(state: string): string {
