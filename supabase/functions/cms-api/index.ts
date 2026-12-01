@@ -1110,7 +1110,7 @@ function renderActivityText(
   const who = person(d.username ?? d.display_name ?? d.author_name);
   const num = (v: unknown): number => Number(v) || 0;
   const chNo = String(d.chapter_number ?? "?");
-  const reason = String(d.reason ?? "").trim();
+  const reason = String(d.reason ?? d.note ?? "").trim();
   const withReason = (base: string): string =>
     reason ? `${base} (${reason})` : base;
   const fields = (Array.isArray(d.fields) ? d.fields : [])
@@ -1178,12 +1178,24 @@ function renderActivityText(
       );
     case "chapter.unsuspend":
       return `Membuka penangguhan bab ${chNo} ${q(d.title)} (novel ${qt(d.novel_title)})`;
-    case "contract.approved":
-      return "Menyetujui kontrak";
+    case "contract.approved": {
+      const what = d.novel_title ? ` novel ${qt(d.novel_title)}` : "";
+      const w = (d.username || d.display_name || d.author_name)
+        ? ` — ${who}`
+        : "";
+      return withReason(`Menyetujui kontrak${what}${w}`);
+    }
     case "contract.grant":
-      return `Memberi kontrak ke penulis ${q(d.display_name || d.username)} (novel ${qt(d.novel_title)})`;
-    case "contract.rejected":
-      return "Menolak kontrak";
+      return withReason(
+        `Memberi kontrak ke penulis ${q(d.display_name || d.username)} (novel ${qt(d.novel_title)})`,
+      );
+    case "contract.rejected": {
+      const what = d.novel_title ? ` novel ${qt(d.novel_title)}` : "";
+      const w = (d.username || d.display_name || d.author_name)
+        ? ` — ${who}`
+        : "";
+      return withReason(`Menolak kontrak${what}${w}`);
+    }
     case "chat.delete":
       return "Menghapus pesan chat";
     case "chat.mute":
@@ -3830,7 +3842,53 @@ async function handle(req: Request): Promise<Response> {
         site_slug: site,
         target_type: "contract_application",
         target_id: id,
-        detail: { status },
+        // Detail lengkap supaya log aktivitas Dashboard bisa menulis
+        // kalimat yang berguna (judul novel, penulis, alasan) — dulu
+        // hanya {status} sehingga log cuma "Menolak kontrak" tanpa
+        // konteks apa pun. Diambil dari baris kontrak hasil PATCH
+        // (best-effort; bila gagal, log tetap tersimpan minimal).
+        detail: await (async () => {
+          const base: Record<string, unknown> = { status };
+          try {
+            const row = (Array.isArray(data) ? data[0] : null) as
+              | Record<string, unknown>
+              | null;
+            const novelId = String(row?.novel_id ?? "");
+            const authorId = String(row?.author_id ?? "");
+            if (novelId) {
+              const nv = await proxyToSite(
+                site,
+                "novels",
+                `select=title&limit=1&id=eq.${encodeURIComponent(novelId)}`,
+                "GET",
+                null,
+              );
+              const nRow = (Array.isArray(nv.data) ? nv.data[0] : null) as
+                | Record<string, unknown>
+                | null;
+              if (nRow?.title) base.novel_title = nRow.title;
+            }
+            if (authorId) {
+              const au = await proxyToSite(
+                site,
+                "authors",
+                `select=username,display_name&limit=1&id=eq.${encodeURIComponent(authorId)}`,
+                "GET",
+                null,
+              );
+              const aRow = (Array.isArray(au.data) ? au.data[0] : null) as
+                | Record<string, unknown>
+                | null;
+              if (aRow?.username) base.username = aRow.username;
+              if (aRow?.display_name) base.display_name = aRow.display_name;
+            }
+            if (row?.review_note) base.reason = row.review_note;
+            else if (body.review_note) base.reason = body.review_note;
+          } catch (_e) {
+            /* Log tetap tersimpan dengan detail minimal. */
+          }
+          return base;
+        })(),
       });
       return json(req, 200, { ok: true, contract: data });
     }

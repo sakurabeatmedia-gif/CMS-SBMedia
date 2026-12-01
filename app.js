@@ -478,6 +478,10 @@ function normContract(c) {
     reads: c.reads || 0,
     retention: c.retention || '-',
     status: normContractStatus(c.status),
+    /* Alasan ada di kolom review_note (bukan "reason") — baris
+       "Sudah diputuskan" dibaca mentah dari tabel, jadi tanpa
+       pemetaan ini alasan tolak/cabut tidak pernah tampil. */
+    reason: c.reason || c.review_note || '',
     submitted: c.submitted || c.created_at || '',
   });
 }
