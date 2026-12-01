@@ -433,6 +433,9 @@ function normAuthor(a) {
        dipilih penulis (avatar_border) tampil di bawahnya bila ada. */
     vip_level: a.vip_level || a.vipLevel || vipEffectiveLevel(a),
     vip_frame: a.vip_frame || a.vipFrame || (a.avatar_border ? 'Bingkai VIP ' + a.avatar_border : ''),
+    /* Sampul nama manual (diberikan admin dari halaman Sampul Nama);
+       null = otomatis dari VIP/status. */
+    name_cover: a.name_cover || null,
     is_banned: !!a.is_banned,
     banned_reason: a.banned_reason || '',
     banned_at: a.banned_at || null,
@@ -579,6 +582,11 @@ function normActivity(a) {
       const lvl = numField('level');
       if (/revoke|hapus/.test(action)) text = actorPrefix + 'Menghapus VIP penulis ' + who + reasonPart;
       else text = actorPrefix + 'Memberi VIP ' + (lvl != null ? lvl : '') + ' ke penulis ' + who + reasonPart;
+    } else if (/name_cover/.test(action)) {
+      const coverKey = strField('cover');
+      const coverName = coverKey ? coverLabel(coverKey) : '';
+      if (/revoke|hapus/.test(action)) text = actorPrefix + 'Menghapus sampul manual penulis ' + who + reasonPart;
+      else text = actorPrefix + 'Memberi sampul ' + coverName + ' ke penulis ' + who + reasonPart;
     }
   } else if (isContract) {
     if (verb === 'approve') text = actorPrefix + 'Menyetujui kontrak novel ' + quoted(title) + (who ? ' (' + who + ')' : '');
@@ -1462,7 +1470,7 @@ async function renderAuthors() {
       '<td>' + (a.is_banned
         ? '<button class="btn btn-small btn-success" type="button" data-unblock-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Buka Blokir</button> '
         : '<button class="btn btn-small btn-danger" type="button" data-block-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Blokir</button> ') +
-      '<button class="btn btn-small" type="button" data-vip-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '" data-author-vip="' + escHtml(a.vip_level || '') + '">Beri VIP</button> ' +
+      '<button class="btn btn-small" type="button" data-vip-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '" data-author-vip="' + escHtml(a.vip_level || '') + '" data-author-cover="' + escHtml(a.name_cover || '') + '">Beri VIP</button> ' +
       '<button class="btn btn-small btn-danger" type="button" data-del-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Hapus</button></td></tr>';
     }).join('') +
     '</tbody></table></div></div>' +
@@ -1574,6 +1582,7 @@ function showAuthorVipModal(btn) {
   const name = btn.dataset.authorName || '';
   const username = btn.dataset.authorUsername || '';
   const current = parseInt(btn.dataset.authorVip || '0', 10) || 0;
+  const manualCover = btn.dataset.authorCover || '';
   const label = name + (username ? ' (@' + username + ')' : '');
   const options = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((lv) =>
     '<option value="' + lv + '"' + (lv === current ? ' selected' : '') + '>VIP ' + lv + '</option>').join('');
@@ -1581,13 +1590,28 @@ function showAuthorVipModal(btn) {
     '<form id="vipAuthorForm">' +
     '<p>Beri VIP ke <strong>' + escHtml(label) + '</strong>. Sampul nama + bingkai avatar penulis ' +
     'akan mengikuti level yang dipilih (lihat halaman <strong>Sampul Nama</strong>).</p>' +
-    '<p class="muted">VIP saat ini: ' + (current ? '<strong>VIP ' + current + '</strong>' : 'belum VIP') + '.</p>' +
+    '<p class="muted">VIP saat ini: ' + (current ? '<strong>VIP ' + current + '</strong>' : 'belum VIP') + '.' +
+    (manualCover ? ' Sampul manual: <strong>' + escHtml(coverLabel(manualCover)) + '</strong>.' : '') + '</p>' +
     '<div class="form-field"><label>Level VIP<select name="level">' + options + '</select></label></div>' +
     '<div class="form-field"><label>Catatan (opsional)<input name="reason" type="text" placeholder="cth. Penulis aktif, 20 novel, 1 jt dibaca"></label></div>' +
     '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelVipAuthor">Batal</button>' +
     (current ? '<button type="button" class="btn btn-danger" id="revokeVipAuthor">Hapus VIP</button>' : '') +
+    (manualCover ? '<button type="button" class="btn btn-ghost" id="revokeCoverAuthor">Hapus Sampul Manual</button>' : '') +
     '<button type="submit" class="btn btn-p">Beri VIP</button></div></form>');
   $('#cancelVipAuthor').addEventListener('click', closeModal);
+  const revokeCoverBtn = $('#revokeCoverAuthor');
+  if (revokeCoverBtn) {
+    revokeCoverBtn.addEventListener('click', async () => {
+      try {
+        await api('/authors/' + id + '/name-cover', { method: 'POST', body: { cover: null } });
+        closeModal();
+        toast('Sampul manual penulis "' + (name || username || id) + '" dicabut (sampul kembali mengikuti VIP/status otomatis).');
+        renderAuthors();
+      } catch (err) {
+        toast('Gagal mencabut sampul: ' + err.message, true);
+      }
+    });
+  }
   const revokeBtn = $('#revokeVipAuthor');
   if (revokeBtn) {
     revokeBtn.addEventListener('click', async () => {
@@ -1638,6 +1662,13 @@ const NAME_COVERS = [
   { key: 'penulis-kontrak', label: 'Penulis Kontrak', file: 'assets/name-covers/penulis-kontrak.webp', ready: true, desc: 'Kotak biasa, warna emas saja — tanpa cahaya.' },
 ];
 
+/* Label sampul dari kuncinya (vip-5 -> 'VIP 5', dst.) — dipakai
+   log aktivitas + modal pemberian. */
+function coverLabel(key) {
+  const c = NAME_COVERS.find((x) => x.key === key);
+  return c ? c.label : (key || '');
+}
+
 function renderNameCovers() {
   const app = $('#app');
   const cards = NAME_COVERS.map((c) => {
@@ -1645,19 +1676,110 @@ function renderNameCovers() {
       return '<div class="cover-card cover-soon"><div class="cover-preview cover-empty"><span>Segera dibuat</span></div>' +
         '<div class="cover-meta"><strong>' + escHtml(c.label) + '</strong><small>' + escHtml(c.desc) + '</small></div></div>';
     }
-    return '<div class="cover-card"><div class="cover-preview" style="background-image:url(\'' + escHtml(c.file) + '\')">' +
+    return '<div class="cover-card cover-clickable" role="button" tabindex="0" data-give-cover="' + escHtml(c.key) + '" title="Klik untuk memberikan sampul ini ke penulis"><div class="cover-preview" style="background-image:url(\'' + escHtml(c.file) + '\')">' +
       '<span class="cover-name">Nama Penulis</span></div>' +
       '<div class="cover-meta"><strong>' + escHtml(c.label) + '</strong><small>' + escHtml(c.desc) + '</small>' +
-      '<small class="muted">' + escHtml(c.file) + '</small></div></div>';
+      '<small class="muted">' + escHtml(c.file) + '</small>' +
+      '<button type="button" class="btn btn-small cover-give-btn" data-give-cover="' + escHtml(c.key) + '">Beri Sampul</button></div></div>';
   }).join('');
   app.innerHTML = pageHead('Sampul Nama', NAME_COVERS.filter((c) => c.ready).length + ' dari ' + NAME_COVERS.length + ' sampul siap') +
     siteGuard() +
     notice('Sampul nama = latar di belakang teks nama (tanpa teks di gambarnya — nama ditaruh situs di atas gambar). ' +
     'Tiap level VIP beda warna + gelombang + cahayanya; makin tinggi makin megah. ' +
     'Penulis biasa &amp; kontrak pakai kotak biasa, warna saja. ' +
-    '<strong>Pemberian dilakukan manual oleh admin</strong> dari halaman Penulis → tombol <strong>Beri VIP</strong> ' +
-    '— mis. untuk penulis yang banyak berkontribusi, atau bila sampul otomatis di website sedang error.', 'sampul-info') +
+    '<strong>Klik sampul untuk memberikannya</strong> ke penulis pilihan — sampul langsung terpasang di nama akun penulis di website Nara Novel. ' +
+    'Sampul VIP sekaligus memberi status VIP (sampul + bingkai avatar); sampul Penulis Kontrak hanya visual, tidak mengubah kontrak.', 'sampul-info') +
     '<div class="cover-grid">' + cards + '</div>';
+  /* Klik kartu (atau tombolnya) -> modal pemberian sampul. */
+  app.querySelectorAll('.cover-clickable').forEach((el) => {
+    const open = () => showGiveCoverModal(el.getAttribute('data-give-cover'));
+    el.addEventListener('click', open);
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
+    });
+  });
+}
+
+/* ---------- Beri Sampul (klik sampul -> pilih penulis) ---------- */
+async function showGiveCoverModal(coverKey) {
+  const cover = NAME_COVERS.find((c) => c.key === coverKey);
+  if (!cover) return;
+  const isVip = coverKey.indexOf('vip-') === 0;
+  const level = isVip ? parseInt(coverKey.slice(4), 10) : (coverKey === 'penulis-biasa' ? 0 : null);
+  let authors = [];
+  try { authors = await api('/authors'); } catch (e) { authors = []; }
+  const effect = isVip
+    ? 'Penulis ini akan diberi <strong>VIP ' + level + '</strong> (sampul nama + bingkai avatar VIP ' + level + ') dan sampul ini langsung terpasang di nama akunnya di Nara Novel.'
+    : coverKey === 'penulis-biasa'
+      ? 'Sampul Penulis Biasa akan dipasang di nama akun penulis ini dan VIP manualnya dihapus (kembali ke hitungan top-up).'
+      : 'Sampul Penulis Kontrak akan dipasang di nama akun penulis ini. Hanya visual — status kontrak penulis TIDAK berubah (kontrak tetap lewat Tinjau Kontrak).';
+  openModal('Beri Sampul — ' + cover.label,
+    '<div class="cover-preview" style="background-image:url(\'' + escHtml(cover.file) + '\');margin-bottom:10px"><span class="cover-name">Nama Penulis</span></div>' +
+    '<p>' + effect + '</p>' +
+    '<div class="form-field"><label>Cari penulis<input type="search" id="giveCoverSearch" placeholder="Cari nama, @username, atau email..." aria-label="Cari penulis"></label></div>' +
+    '<div class="form-field"><label>Penerima</label><div id="giveCoverSelected"></div><div id="giveCoverResults" class="grant-results" role="listbox" aria-label="Hasil pencarian penulis"></div></div>' +
+    '<div class="form-field"><label>Catatan (opsional)<input id="giveCoverReason" type="text" placeholder="cth. Penulis aktif, 20 novel"></label></div>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelGiveCover">Batal</button>' +
+    '<button type="button" class="btn btn-p" id="confirmGiveCover">Berikan Sampul</button></div>');
+  $('#cancelGiveCover').addEventListener('click', closeModal);
+  let selectedCoverAuthorId = null;
+  const drawCoverResults = () => {
+    const q = String($('#giveCoverSearch').value || '').toLowerCase();
+    const list = (Array.isArray(authors) ? authors : []).filter((a) => {
+      if (!q) return true;
+      const hay = [a.display_name, a.name, a.username, a.email, a.id].filter(Boolean).join(' ').toLowerCase();
+      return hay.includes(q);
+    });
+    const box = $('#giveCoverResults');
+    box.innerHTML = list.length ? list.slice(0, 100).map((a) => {
+      const sel = String(a.id) === String(selectedCoverAuthorId);
+      return '<button type="button" class="grant-result' + (sel ? ' selected' : '') + '" data-author-id="' + escHtml(a.id) + '" role="option" aria-selected="' + sel + '">' +
+        avatarHtml(a, 40) +
+        '<span class="grant-result-meta"><strong>' + escHtml(a.name || '-') +
+        (a.is_banned ? ' <span class="badge badge-red">Diblokir</span>' : '') + '</strong>' +
+        '<small>' + (a.username ? '@' + escHtml(a.username) : '') + (a.email ? ' · ' + escHtml(a.email) : '') + '</small>' +
+        (shortId(a.id) ? '<small class="short-id">' + escHtml(shortIdLabel(a.id)) + '</small>' : '') +
+        (a.vip_level ? '<small>VIP ' + escHtml(a.vip_level) + '</small>' : '') +
+        (a.name_cover ? '<small>Sampul saat ini: ' + escHtml(coverLabel(a.name_cover)) + '</small>' : '') +
+        '</span></button>';
+    }).join('') : '<p class="empty">Tidak ada penulis yang cocok.</p>';
+    const selBox = $('#giveCoverSelected');
+    const selAuthor = (Array.isArray(authors) ? authors : []).find((a) => String(a.id) === String(selectedCoverAuthorId));
+    selBox.innerHTML = selAuthor
+      ? '<div class="grant-selected">' + avatarHtml(selAuthor, 40) +
+        '<span class="grant-result-meta"><strong>Penerima: ' + escHtml(selAuthor.name || '-') + '</strong>' +
+        '<small>' + (selAuthor.username ? '@' + escHtml(selAuthor.username) : '') + (selAuthor.email ? ' · ' + escHtml(selAuthor.email) : '') + '</small>' +
+        (shortId(selAuthor.id) ? '<small class="short-id">' + escHtml(shortIdLabel(selAuthor.id)) + '</small>' : '') + '</span></div>'
+      : '<p class="muted">Belum ada penerima dipilih — ketik nama lalu klik salah satu hasil.</p>';
+  };
+  $('#giveCoverResults').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-author-id]');
+    if (!btn) return;
+    selectedCoverAuthorId = btn.getAttribute('data-author-id');
+    drawCoverResults();
+  });
+  $('#giveCoverSearch').addEventListener('input', drawCoverResults);
+  drawCoverResults();
+  $('#confirmGiveCover').addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    if (!selectedCoverAuthorId) { toast('Pilih penerima dulu.', true); return; }
+    const reason = String($('#giveCoverReason').value || '').trim();
+    const target = (Array.isArray(authors) ? authors : []).find((a) => String(a.id) === String(selectedCoverAuthorId));
+    btn.disabled = true;
+    btn.textContent = 'Mengirim...';
+    try {
+      await api('/authors/' + selectedCoverAuthorId + '/name-cover', {
+        method: 'POST',
+        body: { cover: coverKey, level: level, reason: reason },
+      });
+      closeModal();
+      toast('Sampul ' + cover.label + ' diberikan ke ' + (target ? (target.name || target.username || '') : '') + ' — langsung terpasang di nama akunnya di Nara Novel.');
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = 'Berikan Sampul';
+      toast('Gagal memberi sampul: ' + err.message, true);
+    }
+  });
 }
 
 /* ---------- Tinjau Kontrak ---------- */

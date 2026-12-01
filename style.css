@@ -351,6 +351,12 @@ tbody tr:hover { background: var(--surface-muted); }
 /* ---------- Sampul Nama (galeri cover latar nama) ---------- */
 .cover-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; margin-top: 14px; }
 .cover-card { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); overflow: hidden; }
+/* Kartu sampul yang siap: tanpa bingkai kotak supaya siluet gelombang
+   gambarnya yang jadi bentuk; bisa diklik untuk memberikan sampul. */
+.cover-card.cover-clickable { background: transparent; border: none; box-shadow: none; cursor: pointer; }
+.cover-card.cover-clickable:hover .cover-preview, .cover-card.cover-clickable:focus-visible .cover-preview { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }
+.cover-card.cover-clickable .cover-preview { background-color: transparent; }
+.cover-give-btn { margin-top: 8px; }
 .cover-preview { position: relative; aspect-ratio: 3 / 1; background-size: cover; background-position: center; display: flex; align-items: center; justify-content: center; }
 .cover-name { color: #fff; font-size: 20px; font-weight: 700; text-shadow: 0 1px 8px rgba(0, 0, 0, .65); letter-spacing: .3px; padding: 0 10px; text-align: center; }
 .cover-empty { background: var(--accent-soft); color: var(--muted); font-size: 14px; }
