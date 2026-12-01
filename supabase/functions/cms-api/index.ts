@@ -43,6 +43,7 @@ const TABLE_WHITELIST = new Set([
   "chat_messages",
   "reports",
   "coin_transactions",
+  "coin_wallets",
   "author_royalties",
 ]);
 
