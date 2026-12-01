@@ -1625,17 +1625,17 @@ function showAuthorVipModal(btn) {
    admin tahu set lengkapnya. */
 const NAME_COVERS = [
   { key: 'vip-1', label: 'VIP 1', file: 'assets/name-covers/vip-1.webp', ready: true, desc: 'Biru gelap, garis tipis, glow redup.' },
-  { key: 'vip-2', label: 'VIP 2', file: '', ready: false, desc: 'Biru terang, gelombang sangat halus.' },
-  { key: 'vip-3', label: 'VIP 3', file: '', ready: false, desc: 'Teal, gelombang halus, glow ringan.' },
-  { key: 'vip-4', label: 'VIP 4', file: '', ready: false, desc: 'Hijau emerald, gelombang ringan.' },
+  { key: 'vip-2', label: 'VIP 2', file: 'assets/name-covers/vip-2.webp', ready: true, desc: 'Biru terang, gelombang sangat halus.' },
+  { key: 'vip-3', label: 'VIP 3', file: 'assets/name-covers/vip-3.webp', ready: true, desc: 'Teal, gelombang halus, glow ringan.' },
+  { key: 'vip-4', label: 'VIP 4', file: 'assets/name-covers/vip-4.webp', ready: true, desc: 'Hijau emerald, gelombang ringan.' },
   { key: 'vip-5', label: 'VIP 5', file: 'assets/name-covers/vip-5.webp', ready: true, desc: 'Ungu, gelombang sedang, cahaya jelas.' },
-  { key: 'vip-6', label: 'VIP 6', file: '', ready: false, desc: 'Magenta, gelombang sedang + sedikit sinar.' },
-  { key: 'vip-7', label: 'VIP 7', file: '', ready: false, desc: 'Merah crimson, gelombang kuat, sinar.' },
-  { key: 'vip-8', label: 'VIP 8', file: '', ready: false, desc: 'Oranye, gelombang kuat + partikel.' },
-  { key: 'vip-9', label: 'VIP 9', file: '', ready: false, desc: 'Emas-putih, gelombang besar, sangat terang.' },
+  { key: 'vip-6', label: 'VIP 6', file: 'assets/name-covers/vip-6.webp', ready: true, desc: 'Magenta, gelombang sedang + sedikit sinar.' },
+  { key: 'vip-7', label: 'VIP 7', file: 'assets/name-covers/vip-7.webp', ready: true, desc: 'Merah crimson, gelombang kuat, sinar.' },
+  { key: 'vip-8', label: 'VIP 8', file: 'assets/name-covers/vip-8.webp', ready: true, desc: 'Oranye, gelombang kuat + partikel.' },
+  { key: 'vip-9', label: 'VIP 9', file: 'assets/name-covers/vip-9.webp', ready: true, desc: 'Emas-putih, gelombang besar, sangat terang.' },
   { key: 'vip-10', label: 'VIP 10', file: 'assets/name-covers/vip-10.webp', ready: true, desc: 'Ungu + emas, dua lapis cahaya, paling megah.' },
   { key: 'penulis-biasa', label: 'Penulis Biasa', file: 'assets/name-covers/penulis-biasa.webp', ready: true, desc: 'Kotak biasa, warna ungu saja — tanpa cahaya.' },
-  { key: 'penulis-kontrak', label: 'Penulis Kontrak', file: '', ready: false, desc: 'Kotak biasa, warna emas saja — tanpa cahaya.' },
+  { key: 'penulis-kontrak', label: 'Penulis Kontrak', file: 'assets/name-covers/penulis-kontrak.webp', ready: true, desc: 'Kotak biasa, warna emas saja — tanpa cahaya.' },
 ];
 
 function renderNameCovers() {
