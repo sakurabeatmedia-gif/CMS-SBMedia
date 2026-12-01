@@ -279,6 +279,10 @@ async function api(path, options) {
        melempar dan pemanggil menampilkan saldo '-' secara jujur. */
     if (path === '/wallets') return table('coin_wallets', 'select=author_id,balance,diamond_balance');
     if (path === '/royalties') return table('author_royalties', 'select=*&order=created_at.desc&limit=100');
+    if (path === '/contracted-authors') {
+      const r = await call('/sites/' + slug + '/contracted-authors');
+      return dataOf(r, 'contracted_authors') || [];
+    }
     if (path === '/activity') {
       const r = await call('/sites/' + slug + '/activity');
       const rows = dataOf(r, 'activity');
@@ -759,6 +763,7 @@ const ROUTES = {
   situs: renderSites,
   novel: renderNovels,
   penulis: renderAuthors,
+  'penulis-kontrak': renderContractedAuthors,
   kontrak: renderContracts,
   chat: renderChat,
   laporan: renderReports,
@@ -2050,6 +2055,64 @@ async function showGiveCoverModal(coverKey) {
 }
 
 /* ---------- Tinjau Kontrak ---------- */
+/* ---------- Penulis Kontrak (HALAMAN TERPISAH dari Penulis) ----------
+   Supaya admin mudah mencari penulis yang dikontrak + melihat berapa
+   koin yang sudah mereka hasilkan — tanpa mengaduk halaman Penulis.
+   Data dari Edge GET /sites/:slug/contracted-authors (sudah diurutkan
+   penghasilan terbesar dulu). Royalti = author_share koin (70% dari
+   koin yang dibelanjakan pembaca untuk buka bab). */
+function contractedAuthorCard(a) {
+  const name = a.display_name || a.username || '-';
+  const vip = vipEffectiveLevel(a);
+  const koin = Number(a.total_royalty_koin) || 0;
+  const contracts = Array.isArray(a.contracts) ? a.contracts : [];
+  const searchText = [name, a.username, a.email, shortId(a.author_id)]
+    .concat(contracts.map((c) => c.novel_title || '')).join(' ');
+  return '<div class="card" data-contracted-row data-search="' + escHtml(searchText) + '">' +
+    '<div class="list-row" style="display:flex;gap:12px;align-items:flex-start">' +
+    avatarHtml(a, 48) +
+    '<div style="flex:1;min-width:0">' +
+    '<div style="font-weight:600;font-size:16px">' + escHtml(name) + ' ' + statusBadge('Penulis Nara') + (vip > 0 ? ' <span class="badge badge-blue">VIP ' + vip + '</span>' : '') + (a.is_banned ? ' ' + statusBadge('Diblokir') : '') + '</div>' +
+    '<div class="muted" style="font-size:13px">@' + escHtml(a.username || '-') + ' · ' + escHtml(a.email || '-') + ' · ' + escHtml(shortIdLabel(a.author_id)) + '</div>' +
+    '<div style="margin-top:8px">' + contracts.map((c) =>
+      '<div style="font-size:13px">📖 <strong>' + escHtml(c.novel_title || '-') + '</strong> · dikontrak ' + escHtml(String(c.contracted_at || '').slice(0, 10) || '-') + ' · ' + fmtNum(c.novel_reads || 0) + ' dibaca' + (c.review_note ? ' · <span class="muted">' + escHtml(c.review_note) + '</span>' : '') + '</div>'
+    ).join('') + '</div>' +
+    '</div>' +
+    '<div style="text-align:right;min-width:150px">' +
+    '<div style="font-size:22px;font-weight:700;color:#059669">' + fmtNum(koin) + ' koin</div>' +
+    '<div class="muted" style="font-size:13px">' + fmtRp(Math.round(koin * 100)) + '</div>' +
+    '<div class="muted" style="font-size:13px;margin-top:4px">' + fmtNum(a.royalty_count || 0) + ' bab dibuka berbayar · ' + fmtNum(a.total_reads || 0) + ' total dibaca</div>' +
+    (a.last_royalty_at ? '<div class="muted" style="font-size:12px">Royalti terakhir ' + escHtml(String(a.last_royalty_at).slice(0, 10)) + '</div>' : '') +
+    '</div></div></div>';
+}
+async function renderContractedAuthors() {
+  const app = $('#app');
+  let list = [];
+  try {
+    list = await api('/contracted-authors');
+  } catch (e) {
+    app.innerHTML = pageHead('Penulis Kontrak', 'Gagal memuat') + siteGuard() +
+      '<div class="card"><p class="empty">Gagal memuat penulis kontrak: ' + escHtml(e.message) + '</p></div>';
+    return;
+  }
+  const totalKoin = list.reduce((s, a) => s + (Number(a.total_royalty_koin) || 0), 0);
+  const totalUnlock = list.reduce((s, a) => s + (Number(a.royalty_count) || 0), 0);
+  app.innerHTML = pageHead('Penulis Kontrak', list.length + ' penulis dikontrak · ' + fmtNum(totalKoin) + ' koin royalti (' + fmtRp(Math.round(totalKoin * 100)) + ') · ' + fmtNum(totalUnlock) + ' bab dibuka') + siteGuard() +
+    '<div class="card"><p class="muted">Halaman ini KHUSUS penulis yang sudah dikontrak — terpisah dari halaman Penulis supaya mudah dicari. Diurutkan dari penghasilan royalti terbesar. Royalti = 70% dari koin yang dibelanjakan pembaca untuk membuka bab (1 koin = Rp100). Penulis yang kontraknya dicabut hilang dari daftar ini.</p>' +
+    '<div class="form-field"><label>Cari penulis / novel<input id="contractedSearch" type="search" placeholder="cth. Sari Wulandari atau Jendela"></label></div></div>' +
+    (list.length
+      ? '<div id="contractedList">' + list.map(contractedAuthorCard).join('') + '</div>'
+      : '<div class="card"><p class="empty">Belum ada penulis kontrak. Beri kontrak lewat halaman Penulis → "Beri Kontrak" atau detail novel → "Jadikan Premium".</p></div>');
+  const q = $('#contractedSearch');
+  if (q) q.addEventListener('input', () => {
+    const needle = q.value.trim().toLowerCase();
+    $$('#contractedList [data-contracted-row]').forEach((row) => {
+      row.style.display = !needle || (row.dataset.search || '').toLowerCase().includes(needle) ? '' : 'none';
+    });
+  });
+  refreshBadges();
+}
+
 async function renderContracts() {
   const app = $('#app');
   const contracts = await api('/contracts');

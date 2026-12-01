@@ -3608,6 +3608,152 @@ async function handle(req: Request): Promise<Response> {
       });
     }
 
+    // ----- GET /sites/:slug/contracted-authors — Penulis Kontrak -----
+    // Halaman "Penulis Kontrak" (TERPISAH dari Penulis, supaya mudah
+    // mencari yang dikontrak): siapa saja yang sudah dikontrak + berapa
+    // koin yang sudah mereka hasilkan (royalti 70% dari unlock bab,
+    // tabel author_royalties.author_share). Diurutkan penghasilan
+    // terbesar dulu.
+    if (
+      method === "GET" && parts.length === 3 && parts[0] === "sites" &&
+      parts[2] === "contracted-authors"
+    ) {
+      const slug = parts[1];
+      // (a) Kontrak yang disetujui.
+      const contractsRes = await proxyToSite(
+        slug,
+        "contract_applications",
+        "select=id,novel_id,author_id,created_at,reviewed_at,review_note&status=eq.approved&order=reviewed_at.desc&limit=1000",
+        "GET",
+        null,
+      );
+      if (contractsRes.status >= 400) {
+        if (isMissingColumnError(contractsRes.status, contractsRes.data)) {
+          return err(
+            req,
+            501,
+            "Tabel contract_applications belum ada di situs ini — jalankan migrasi kontrak dulu.",
+          );
+        }
+        return json(req, contractsRes.status, {
+          ok: false,
+          error: "Gagal memuat kontrak.",
+          data: contractsRes.data,
+        });
+      }
+      const contracts = (
+        Array.isArray(contractsRes.data) ? contractsRes.data : []
+      ) as Record<string, unknown>[];
+      // (b) Penulis + novel (judul + dibaca).
+      const authorsRes = await proxyToSite(
+        slug,
+        "authors",
+        "select=*&limit=1000",
+        "GET",
+        null,
+      );
+      const authors = (
+        Array.isArray(authorsRes.data) ? authorsRes.data : []
+      ) as Record<string, unknown>[];
+      const novelsRes = await proxyToSite(
+        slug,
+        "novels",
+        "select=id,title,author_id,read_count&limit=1000",
+        "GET",
+        null,
+      );
+      const novels = (
+        Array.isArray(novelsRes.data) ? novelsRes.data : []
+      ) as Record<string, unknown>[];
+      const novelById = new Map(
+        novels.map((n) => [String(n.id), n]),
+      );
+      // (c) Royalti per penulis (author_share koin). Bila tabel royalti
+      // gagal dibaca, halaman tetap tampil dengan total 0 + penanda.
+      let royaltiesUnavailable = false;
+      const royaltyByAuthor = new Map<
+        string,
+        { total: number; count: number; last: string | null }
+      >();
+      const royRes = await proxyToSite(
+        slug,
+        "author_royalties",
+        "select=author_id,novel_id,author_share,created_at&limit=1000",
+        "GET",
+        null,
+      );
+      if (royRes.status >= 400 || !Array.isArray(royRes.data)) {
+        royaltiesUnavailable = true;
+      } else {
+        for (const r of royRes.data as Record<string, unknown>[]) {
+          const aid = String(r.author_id ?? "");
+          if (!aid) continue;
+          const cur = royaltyByAuthor.get(aid) ??
+            { total: 0, count: 0, last: null };
+          cur.total += Number(r.author_share) || 0;
+          cur.count += 1;
+          const d = String(r.created_at ?? "");
+          if (d && (!cur.last || d > cur.last)) cur.last = d;
+          royaltyByAuthor.set(aid, cur);
+        }
+      }
+      // (d) Kelompokkan per penulis.
+      const byAuthor = new Map<string, Record<string, unknown>>();
+      for (const c of contracts) {
+        const aid = String(c.author_id ?? "");
+        if (!aid) continue;
+        const a = authors.find((x) => String(x.id) === aid);
+        if (!byAuthor.has(aid)) {
+          byAuthor.set(aid, {
+            author_id: aid,
+            display_name: a?.display_name ?? null,
+            username: a?.username ?? null,
+            email: a?.email ?? null,
+            avatar_url: a?.avatar_url ?? null,
+            vip_override: a?.vip_override ?? null,
+            total_topup_rp: a?.total_topup_rp ?? null,
+            is_banned: a?.is_banned ?? false,
+            contracts: [],
+            total_royalty_koin: 0,
+            royalty_count: 0,
+            last_royalty_at: null,
+            total_reads: 0,
+          });
+        }
+        const row = byAuthor.get(aid)!;
+        const nv = novelById.get(String(c.novel_id ?? ""));
+        (row.contracts as unknown[]).push({
+          contract_id: c.id,
+          novel_id: c.novel_id,
+          novel_title: nv?.title ?? null,
+          novel_reads: Number(nv?.read_count) || 0,
+          contracted_at: c.reviewed_at ?? c.created_at ?? null,
+          review_note: c.review_note ?? null,
+        });
+        row.total_reads = Number(row.total_reads) +
+          (Number(nv?.read_count) || 0);
+      }
+      for (const [aid, row] of byAuthor) {
+        const r = royaltyByAuthor.get(aid);
+        if (r) {
+          row.total_royalty_koin = Math.round(r.total * 100) / 100;
+          row.royalty_count = r.count;
+          row.last_royalty_at = r.last;
+        }
+      }
+      const list = [...byAuthor.values()].sort((x, y) =>
+        Number(y.total_royalty_koin) - Number(x.total_royalty_koin) ||
+        String(y.contracts[0]?.contracted_at ?? "").localeCompare(
+          String(x.contracts[0]?.contracted_at ?? ""),
+        )
+      );
+      return json(req, 200, {
+        ok: true,
+        contracted_authors: list,
+        royalties_unavailable: royaltiesUnavailable,
+      });
+    }
+
     // ----- GET /contracts/pending -----
     if (
       method === "GET" && parts.length === 2 && parts[0] === "contracts" &&
