@@ -3869,6 +3869,193 @@ async function handle(req: Request): Promise<Response> {
       });
     }
 
+    // ----- GET /sites/:slug/finance — Laporan Keuangan platform -----
+    // Bukan cuma penghasilan penulis: ini laporan untuk PUSAT — berapa
+    // koin dibelanjakan pembaca, berapa bagian platform (30%), berapa
+    // royalti penulis (70%), berapa top-up uang asli masuk, berapa koin
+    // gratis yang keluar (pemberian admin, referral, misi), dan berapa
+    // koin beredar. Query ?days=N membatasi periode (default semua).
+    // JUJUR soal uang: nilai Rp = koin x Rp100 (nilai tukar koin).
+    // Uang tunai asli HANYA dari top-up — gateway belum aktif, jadi
+    // top-up masih Rp0. Bagian platform 30% adalah koin di sistem,
+    // bukan uang yang sudah dicairkan.
+    if (
+      method === "GET" && parts.length === 3 && parts[0] === "sites" &&
+      parts[2] === "finance"
+    ) {
+      const slug = parts[1];
+      const daysRaw = Number(url.searchParams.get("days") ?? "");
+      const days = Number.isInteger(daysRaw) && daysRaw > 0 ? daysRaw : null;
+      const cutoff = days
+        ? new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString()
+        : null;
+      const dateFilter = cutoff
+        ? `&created_at=gte.${encodeURIComponent(cutoff)}`
+        : "";
+      const warnings: string[] = [];
+      // (a) Royalti: sumber kebenaran pembelanjaan pembaca.
+      const royRes = await proxyToSite(
+        slug,
+        "author_royalties",
+        `select=author_id,novel_id,coins_spent,author_share,created_at&order=created_at.desc&limit=1000${dateFilter}`,
+        "GET",
+        null,
+      );
+      if (royRes.status >= 400 || !Array.isArray(royRes.data)) {
+        return json(req, royRes.status >= 400 ? royRes.status : 500, {
+          ok: false,
+          error: "Gagal memuat data royalti.",
+          data: royRes.data,
+        });
+      }
+      const royRows = royRes.data as Record<string, unknown>[];
+      // (b) Transaksi koin/diamond per jenis (arus keluar-masuk).
+      const txRes = await proxyToSite(
+        slug,
+        "coin_transactions",
+        `select=source,amount,currency,created_at&order=created_at.desc&limit=1000${dateFilter}`,
+        "GET",
+        null,
+      );
+      const txRows = Array.isArray(txRes.data)
+        ? txRes.data as Record<string, unknown>[]
+        : [];
+      if (txRes.status >= 400) warnings.push("Riwayat transaksi koin tidak bisa dimuat.");
+      // (c) Saldo dompet saat ini (koin beredar) + nama novel/penulis.
+      const walRes = await proxyToSite(
+        slug,
+        "coin_wallets",
+        "select=author_id,balance,diamond_balance&limit=1000",
+        "GET",
+        null,
+      );
+      const walRows = Array.isArray(walRes.data)
+        ? walRes.data as Record<string, unknown>[]
+        : [];
+      const novRes = await proxyToSite(
+        slug,
+        "novels",
+        "select=id,title&limit=1000",
+        "GET",
+        null,
+      );
+      const novels = (Array.isArray(novRes.data) ? novRes.data : []) as
+        Record<string, unknown>[];
+      const novelTitle = new Map(
+        novels.map((n) => [String(n.id), String(n.title ?? "-")]),
+      );
+      const auRes = await proxyToSite(
+        slug,
+        "authors",
+        "select=id,display_name,username&limit=1000",
+        "GET",
+        null,
+      );
+      const authors = (Array.isArray(auRes.data) ? auRes.data : []) as
+        Record<string, unknown>[];
+      const authorName = new Map(
+        authors.map((a) => [
+          String(a.id),
+          String(a.display_name || (a.username ? "@" + a.username : "-")),
+        ]),
+      );
+      const r2 = (v: number) => Math.round(v * 100) / 100;
+      // Total.
+      let spentKoin = 0, royaltyKoin = 0, unlockCount = 0;
+      const perNovel = new Map<string, { spent: number; royalty: number; unlocks: number }>();
+      const perAuthor = new Map<string, { royalty: number; unlocks: number }>();
+      const daily = new Map<string, { spent: number; royalty: number; unlocks: number }>();
+      for (const r of royRows) {
+        const spent = Number(r.coins_spent) || 0;
+        const share = Number(r.author_share) || 0;
+        spentKoin += spent;
+        royaltyKoin += share;
+        unlockCount += 1;
+        const nid = String(r.novel_id ?? "");
+        const pn = perNovel.get(nid) ?? { spent: 0, royalty: 0, unlocks: 0 };
+        pn.spent += spent; pn.royalty += share; pn.unlocks += 1;
+        perNovel.set(nid, pn);
+        const aid = String(r.author_id ?? "");
+        const pa = perAuthor.get(aid) ?? { royalty: 0, unlocks: 0 };
+        pa.royalty += share; pa.unlocks += 1;
+        perAuthor.set(aid, pa);
+        const day = String(r.created_at ?? "").slice(0, 10) || "tanpa tanggal";
+        const pd = daily.get(day) ?? { spent: 0, royalty: 0, unlocks: 0 };
+        pd.spent += spent; pd.royalty += share; pd.unlocks += 1;
+        daily.set(day, pd);
+      }
+      // Arus per jenis transaksi (koin + diamond dipisah).
+      const bySource = new Map<string, { koin: number; diamond: number; count: number }>();
+      let topupKoin = 0, grantKoin = 0, referralKoin = 0;
+      for (const t of txRows) {
+        const cur = String(t.currency || "koin").toLowerCase();
+        const amt = Number(t.amount) || 0;
+        const src = String(t.source ?? "lainnya");
+        const bs = bySource.get(src) ?? { koin: 0, diamond: 0, count: 0 };
+        if (cur === "diamond") bs.diamond += amt; else bs.koin += amt;
+        bs.count += 1;
+        bySource.set(src, bs);
+        if (cur !== "diamond") {
+          if (src === "topup" || src === "top_up") topupKoin += amt;
+          if (src === "admin_grant") grantKoin += amt;
+          if (src === "referral" || src === "referral_reward") referralKoin += amt;
+        }
+      }
+      let circulationKoin = 0, circulationDiamond = 0;
+      for (const w of walRows) {
+        circulationKoin += Number(w.balance) || 0;
+        circulationDiamond += Number(w.diamond_balance) || 0;
+      }
+      const finance = {
+        period_days: days,
+        totals: {
+          spent_koin: r2(spentKoin),
+          spent_rp: Math.round(spentKoin * 100),
+          royalty_koin: r2(royaltyKoin),
+          royalty_rp: Math.round(royaltyKoin * 100),
+          platform_koin: r2(spentKoin - royaltyKoin),
+          platform_rp: Math.round((spentKoin - royaltyKoin) * 100),
+          unlock_count: unlockCount,
+          topup_koin: r2(topupKoin),
+          grant_koin: r2(grantKoin),
+          referral_koin: r2(referralKoin),
+          circulation_koin: r2(circulationKoin),
+          circulation_diamond: r2(circulationDiamond),
+          wallets: walRows.length,
+        },
+        per_novel: [...perNovel.entries()].map(([id, v]) => ({
+          novel_id: id,
+          novel_title: novelTitle.get(id) ?? "-",
+          spent_koin: r2(v.spent),
+          royalty_koin: r2(v.royalty),
+          platform_koin: r2(v.spent - v.royalty),
+          unlocks: v.unlocks,
+        })).sort((a, b) => b.spent_koin - a.spent_koin),
+        per_author: [...perAuthor.entries()].map(([id, v]) => ({
+          author_id: id,
+          author_name: authorName.get(id) ?? "-",
+          royalty_koin: r2(v.royalty),
+          royalty_rp: Math.round(v.royalty * 100),
+          unlocks: v.unlocks,
+        })).sort((a, b) => b.royalty_koin - a.royalty_koin),
+        by_source: [...bySource.entries()].map(([source, v]) => ({
+          source,
+          koin: r2(v.koin),
+          diamond: r2(v.diamond),
+          count: v.count,
+        })).sort((a, b) => Math.abs(b.koin) - Math.abs(a.koin)),
+        daily: [...daily.entries()].map(([day, v]) => ({
+          day,
+          spent_koin: r2(v.spent),
+          royalty_koin: r2(v.royalty),
+          platform_koin: r2(v.spent - v.royalty),
+          unlocks: v.unlocks,
+        })).sort((a, b) => b.day.localeCompare(a.day)).slice(0, 60),
+        warnings,
+      };
+      return json(req, 200, { ok: true, finance });
+    }
+
     // ----- GET /contracts/pending -----
     if (
       method === "GET" && parts.length === 2 && parts[0] === "contracts" &&

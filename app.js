@@ -283,6 +283,11 @@ async function api(path, options) {
       const r = await call('/sites/' + slug + '/contracted-authors');
       return dataOf(r, 'contracted_authors') || [];
     }
+    if (path === '/finance') {
+      const d = opts.days ? '?days=' + Number(opts.days) : '';
+      const r = await call('/sites/' + slug + '/finance' + d);
+      return dataOf(r, 'finance') || null;
+    }
     if (path === '/activity') {
       const r = await call('/sites/' + slug + '/activity');
       const rows = dataOf(r, 'activity');
@@ -777,6 +782,7 @@ const ROUTES = {
   chat: renderChat,
   laporan: renderReports,
   koin: renderCoins,
+  keuangan: renderFinance,
   banner: renderBanners,
   sampul: renderNameCovers,
   event: renderBanners, // alias: halaman "Banner & Event" juga melayani #/event
@@ -2579,6 +2585,73 @@ async function renderCoins() {
 }
 
 /* ---------- Banner & Event (CRUD nyata) ---------- */
+/* ---------- Keuangan (laporan untuk PUSAT) ----------
+   Bukan cuma penghasilan penulis: berapa koin dibelanjakan pembaca,
+   berapa bagian platform (30%), berapa royalti penulis (70%), berapa
+   top-up uang asli masuk, berapa koin gratis keluar, berapa koin
+   beredar. Nilai Rp = koin x Rp100; uang tunai asli HANYA dari top-up
+   (gateway belum aktif). */
+let financeDays = null;
+async function renderFinance() {
+  const app = $('#app');
+  let f = null;
+  try {
+    f = await api('/finance', { days: financeDays });
+  } catch (e) {
+    app.innerHTML = pageHead('Keuangan', 'Gagal memuat') + siteGuard() +
+      '<div class="card"><p class="empty">Gagal memuat laporan keuangan: ' + escHtml(e.message) + '</p></div>';
+    return;
+  }
+  if (!f) {
+    app.innerHTML = pageHead('Keuangan', 'Tidak ada data') + siteGuard() +
+      '<div class="card"><p class="empty">Server tidak mengembalikan data keuangan.</p></div>';
+    return;
+  }
+  const t = f.totals || {};
+  const periodLabel = f.period_days ? f.period_days + ' hari terakhir' : 'Semua waktu';
+  const moneyRow = (rows, cols) => rows.length
+    ? '<div class="table-wrap"><table><thead><tr>' + cols.map((c) => '<th>' + escHtml(c) + '</th>').join('') + '</tr></thead><tbody>' + rows.join('') + '</tbody></table></div>'
+    : '<p class="empty">Belum ada data pada periode ini.</p>';
+  app.innerHTML = pageHead('Keuangan', 'Laporan keuangan platform — ' + periodLabel) + siteGuard() +
+    '<div class="card"><p class="muted">Nilai Rp di sini = koin × Rp100 (nilai tukar koin). <strong>Uang tunai asli yang masuk ke platform HANYA dari top-up</strong> — payment gateway belum aktif (NPWP masih diurus), jadi top-up masih Rp0. Bagian platform 30% adalah koin yang tersimpan di sistem, bukan uang yang sudah dicairkan.</p>' +
+    '<div class="form-field"><label>Periode<select id="financeDays">' +
+    '<option value=""' + (financeDays == null ? ' selected' : '') + '>Semua waktu</option>' +
+    '<option value="1"' + (financeDays === 1 ? ' selected' : '') + '>Hari ini</option>' +
+    '<option value="7"' + (financeDays === 7 ? ' selected' : '') + '>7 hari terakhir</option>' +
+    '<option value="30"' + (financeDays === 30 ? ' selected' : '') + '>30 hari terakhir</option></select></label></div></div>' +
+    '<div class="stat-grid">' +
+    statCard('Koin dibelanjakan pembaca', fmtNum(t.spent_koin || 0) + ' koin', fmtRp(t.spent_rp || 0) + ' · ' + fmtNum(t.unlock_count || 0) + ' bab dibuka') +
+    statCard('Bagian platform (30%)', fmtNum(t.platform_koin || 0) + ' koin', fmtRp(t.platform_rp || 0)) +
+    statCard('Royalti penulis (70%)', fmtNum(t.royalty_koin || 0) + ' koin', fmtRp(t.royalty_rp || 0)) +
+    statCard('Top-up uang asli masuk', fmtNum(t.topup_koin || 0) + ' koin', 'Gateway belum aktif — belum ada uang masuk') +
+    statCard('Koin gratis keluar (admin)', fmtNum(t.grant_koin || 0) + ' koin', 'Pemberian admin · referral ' + fmtNum(t.referral_koin || 0) + ' koin') +
+    statCard('Koin beredar (saldo dompet)', fmtNum(t.circulation_koin || 0) + ' koin', fmtNum(t.wallets || 0) + ' dompet · diamond beredar ' + fmtNum(t.circulation_diamond || 0)) +
+    '</div>' +
+    '<div class="card"><div class="card-head"><h2>Per Novel</h2></div>' +
+    moneyRow((f.per_novel || []).map((n) =>
+      '<tr><td>' + escHtml(n.novel_title) + '</td><td class="num">' + fmtNum(n.spent_koin) + '</td><td class="num">' + fmtNum(n.platform_koin) + '</td><td class="num">' + fmtNum(n.royalty_koin) + '</td><td class="num">' + fmtNum(n.unlocks) + '</td></tr>'
+    ), ['Novel', 'Dibelanjakan (koin)', 'Platform 30% (koin)', 'Royalti 70% (koin)', 'Bab dibuka']) + '</div>' +
+    '<div class="card"><div class="card-head"><h2>Per Penulis (royalti)</h2></div>' +
+    moneyRow((f.per_author || []).map((a) =>
+      '<tr><td>' + escHtml(a.author_name) + '</td><td class="num">' + fmtNum(a.royalty_koin) + ' koin</td><td class="num">' + fmtRp(a.royalty_rp) + '</td><td class="num">' + fmtNum(a.unlocks) + '</td></tr>'
+    ), ['Penulis', 'Royalti (koin)', 'Royalti (Rp)', 'Bab dibuka']) + '</div>' +
+    '<div class="card"><div class="card-head"><h2>Arus koin per jenis</h2></div>' +
+    moneyRow((f.by_source || []).map((s) =>
+      '<tr><td>' + escHtml(txSourceLabel(s.source)) + '</td><td class="num">' + (Number(s.koin) >= 0 ? '+' : '') + fmtNum(s.koin) + ' koin</td><td class="num">' + (Number(s.diamond) ? ((Number(s.diamond) >= 0 ? '+' : '') + fmtNum(s.diamond) + ' diamond') : '—') + '</td><td class="num">' + fmtNum(s.count) + '</td></tr>'
+    ), ['Jenis', 'Koin', 'Diamond', 'Transaksi']) + '</div>' +
+    '<div class="card"><div class="card-head"><h2>Harian</h2></div>' +
+    moneyRow((f.daily || []).map((d) =>
+      '<tr><td>' + escHtml(d.day) + '</td><td class="num">' + fmtNum(d.spent_koin) + '</td><td class="num">' + fmtNum(d.platform_koin) + '</td><td class="num">' + fmtNum(d.royalty_koin) + '</td><td class="num">' + fmtNum(d.unlocks) + '</td></tr>'
+    ), ['Tanggal', 'Dibelanjakan (koin)', 'Platform (koin)', 'Royalti (koin)', 'Bab dibuka']) + '</div>' +
+    ((f.warnings && f.warnings.length) ? '<p class="muted">' + escHtml(f.warnings.join(' ')) + '</p>' : '');
+  const sel = $('#financeDays');
+  if (sel) sel.addEventListener('change', () => {
+    financeDays = sel.value ? Number(sel.value) : null;
+    renderFinance();
+  });
+  refreshBadges();
+}
+
 async function renderBanners() {
   const app = $('#app');
   const loaded = await Promise.all([api('/banners'), api('/events')]);
