@@ -654,6 +654,19 @@ const BANNER_TARGETS = [
   "perpustakaan",
   "akun",
 ];
+/* Penempatan banner: di mana banner tampil di situs. 'home' = carousel
+   utama beranda; 'home-2' = banner kedua di beranda; sisanya = gambar
+   header halaman terkait. Nilai lain ditolak ke 'home'. */
+const BANNER_PLACEMENTS = [
+  "home",
+  "home-2",
+  "jelajahi",
+  "peringkat",
+  "tulis",
+  "perpustakaan",
+  "akun",
+  "event",
+];
 function parseBannerEventBody(
   body: Record<string, unknown>,
   requireTitle: boolean,
@@ -703,6 +716,10 @@ function parseBannerEventBody(
       const t = String(body.btn2_target ?? "").trim();
       data.btn2_target = BANNER_TARGETS.includes(t) ? t : "event";
     }
+    if (body.placement !== undefined) {
+      const pl = String(body.placement ?? "").trim();
+      data.placement = BANNER_PLACEMENTS.includes(pl) ? pl : "home";
+    }
     if (requireTitle) {
       if (data.btn1_target === undefined) data.btn1_target = "tulis";
       if (data.btn2_target === undefined) data.btn2_target = "event";
@@ -710,6 +727,7 @@ function parseBannerEventBody(
       if (data.btn2_text === undefined) data.btn2_text = "";
       if (data.badge === undefined) data.badge = "";
       if (data.subtitle === undefined) data.subtitle = "";
+      if (data.placement === undefined) data.placement = "home";
     }
   } else {
     if (body.body !== undefined || body.description !== undefined) {
@@ -780,6 +798,7 @@ async function proxyToSite(
   queryString: string,
   method: string,
   body: unknown,
+  preferOverride?: string,
 ): Promise<{ status: number; data: unknown }> {
   const found = siteCredentials(slug);
   if ("error" in found) {
@@ -802,11 +821,16 @@ async function proxyToSite(
     Authorization: `Bearer ${key}`,
     "Content-Type": "application/json",
   };
-  if (method === "GET") headers["Prefer"] = "count=exact";
-  // PATCH/POST/DELETE: minta representasi baris kembali supaya pemanggil
-  // bisa memakai hasilnya (mis. PATCH novel -> novel hasil edit).
-  // Tanpa ini PostgREST mengembalikan 204 tanpa body.
-  if (method !== "GET") headers["Prefer"] = "return=representation";
+  if (preferOverride) {
+    headers["Prefer"] = preferOverride;
+  } else if (method === "GET") {
+    headers["Prefer"] = "count=exact";
+  } else {
+    // PATCH/POST/DELETE: minta representasi baris kembali supaya pemanggil
+    // bisa memakai hasilnya (mis. PATCH novel -> novel hasil edit).
+    // Tanpa ini PostgREST mengembalikan 204 tanpa body.
+    headers["Prefer"] = "return=representation";
+  }
   let res: Response;
   try {
     res = await fetch(target, {
@@ -1198,6 +1222,10 @@ function renderActivityText(
     }
     case "upload.image":
       return `Mengunggah gambar ${q(d.path)}`;
+    case "settings.update":
+      return `Mengubah pengaturan situs ${q(d.key)}`;
+    case "settings.delete":
+      return `Menghapus pengaturan situs ${q(d.key)} (kembali ke default)`;
     case "comment.hide":
       return "Menyembunyikan komentar";
     case "comment.restore":
@@ -1694,6 +1722,116 @@ async function handle(req: Request): Promise<Response> {
         detail: { title: String(deleted.title ?? "") },
       });
       return json(req, 200, { ok: true, deleted: id });
+    }
+
+    // ----- Pengaturan situs (tabel site_settings di proyek Nara) -----
+    // Latar situs (PC/ponsel) + teks yang bisa diubah admin.
+    // GET /sites/:slug/settings — semua pengaturan sebagai {key: value}.
+    if (
+      method === "GET" && parts.length === 3 && parts[0] === "sites" &&
+      parts[2] === "settings"
+    ) {
+      const slug = parts[1];
+      const { status, data } = await proxyToSite(
+        slug,
+        "site_settings",
+        "select=key,value&order=key.asc",
+        "GET",
+        null,
+      );
+      if (status >= 400) {
+        return json(req, status, {
+          ok: false,
+          error: "Gagal membaca pengaturan situs.",
+          data,
+        });
+      }
+      const settings: Record<string, unknown> = {};
+      for (const row of Array.isArray(data) ? data : []) {
+        const r = row as Record<string, unknown>;
+        settings[String(r.key)] = r.value;
+      }
+      return json(req, 200, { ok: true, site: slug, settings });
+    }
+
+    // PUT /sites/:slug/settings — simpan satu pengaturan {key, value}.
+    // value boleh string/boolean/number (disimpan sebagai jsonb).
+    if (
+      method === "PUT" && parts.length === 3 && parts[0] === "sites" &&
+      parts[2] === "settings"
+    ) {
+      const slug = parts[1];
+      const body = await readJsonBody(req);
+      const key = String(body.key ?? "").trim();
+      if (!key || key.length > 120 || !/^[a-z0-9_.]+$/i.test(key)) {
+        return err(
+          req,
+          400,
+          "key pengaturan tidak valid (huruf/angka/_/., maks 120).",
+        );
+      }
+      if (body.value === undefined) {
+        return err(req, 400, "value wajib diisi.");
+      }
+      const { status, data } = await proxyToSite(
+        slug,
+        "site_settings",
+        "",
+        "POST",
+        { key, value: body.value },
+        "resolution=merge-duplicates,return=representation",
+      );
+      if (status >= 400) {
+        return json(req, status, {
+          ok: false,
+          error: "Gagal menyimpan pengaturan.",
+          data,
+        });
+      }
+      await writeAudit({
+        admin_email: admin.email,
+        action: "settings.update",
+        site_slug: slug,
+        target_type: "site_setting",
+        target_id: key,
+        detail: { key },
+      });
+      return json(req, 200, {
+        ok: true,
+        setting: Array.isArray(data) ? data[0] : data,
+      });
+    }
+
+    // DELETE /sites/:slug/settings/:key — hapus (kembali ke default situs).
+    if (
+      method === "DELETE" && parts.length === 4 && parts[0] === "sites" &&
+      parts[2] === "settings"
+    ) {
+      const slug = parts[1];
+      const key = decodeURIComponent(parts[3]);
+      const { status, data } = await proxyToSite(
+        slug,
+        "site_settings",
+        `key=eq.${encodeURIComponent(key)}`,
+        "DELETE",
+        null,
+      );
+      if (status >= 400) {
+        return json(req, status, {
+          ok: false,
+          error: "Gagal menghapus pengaturan.",
+          data,
+        });
+      }
+      await writeAudit({
+        admin_email: admin.email,
+        action: "settings.delete",
+        site_slug: slug,
+        target_type: "site_setting",
+        target_id: key,
+        detail: { key },
+      });
+      return json(req, 200, { ok: true });
     }
 
     // ----- POST /sites/:slug/uploads — unggah gambar langsung dari panel -----

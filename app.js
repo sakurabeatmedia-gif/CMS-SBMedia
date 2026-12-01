@@ -307,6 +307,15 @@ async function api(path, options) {
       const rows = dataOf(r, 'events');
       return (Array.isArray(rows) ? rows : []).map((x) => normBannerEvent(x, 'Event'));
     }
+    if (path === '/settings') {
+      const r = await call('/sites/' + slug + '/settings');
+      return (r && r.settings) || {};
+    }
+  }
+  if (method === 'PUT') {
+    if (path === '/settings') {
+      return call('/sites/' + slug + '/settings', { method: 'PUT', body: opts.body || {} });
+    }
   }
   if (method === 'POST') {
     if (path === '/sites') {
@@ -405,6 +414,9 @@ async function api(path, options) {
       return call('/sites/' + slug + path, { method: 'DELETE' });
     }
     if (path.startsWith('/banners/') || path.startsWith('/events/')) {
+      return call('/sites/' + slug + path, { method: 'DELETE' });
+    }
+    if (path.startsWith('/settings/')) {
       return call('/sites/' + slug + path, { method: 'DELETE' });
     }
   }
@@ -688,6 +700,7 @@ function normBannerEvent(row, kind) {
     btn2_text: row.btn2_text || '',
     btn2_target: row.btn2_target || 'event',
     target: row.description || row.target || '',
+    placement: row.placement || 'home',
     image_url: row.image_url || '',
     link_url: row.link_url || '',
     sort_order: row.sort_order != null ? row.sort_order : 0,
@@ -715,6 +728,7 @@ function bannerPayload(b) {
     if (b.body != null) out.body = b.body;
     else if (b.description != null) out.description = b.description;
   } else {
+    if (b.placement != null) out.placement = b.placement;
     if (b.badge != null) out.badge = b.badge;
     if (b.subtitle != null) out.subtitle = b.subtitle;
     else if (b.description != null) out.description = b.description;
@@ -797,6 +811,7 @@ const ROUTES = {
   keuangan: renderFinance,
   log: renderActivityLog,
   banner: renderBanners,
+  tampilan: renderSiteAppearance,
   pengumuman: renderAnnouncements,
   sampul: renderNameCovers,
   event: renderBanners, // alias: halaman "Banner & Event" juga melayani #/event
@@ -2838,7 +2853,7 @@ async function renderBanners() {
   bannerCache = items;
   app.innerHTML = pageHead('Banner & Event', fmtNum(items.length) + ' banner/event terdaftar', '<button class="btn" id="btnAddBanner" type="button">Tambah Banner / Event</button>') +
     siteGuard() +
-    '<p class="muted">Banner tampil di beranda situs. Event yang aktif tampil di halaman Event dan sebagai teks berjalan (ticker) di beranda — ticker hanya menampilkan 2 event pertama (Urutan terkecil), jadi atur Urutan event jadi 0 atau 1 supaya muncul di ticker.</p>' +
+    '<p class="muted">Banner tampil sesuai <b>Penempatan</b>-nya: Beranda = carousel utama, Beranda 2 = banner kedua di bawah "Novel Terbaru", sisanya = gambar header halaman terkait (menggantikan gambar bawaan situs). Event yang aktif tampil di halaman Event dan sebagai teks berjalan (ticker) di beranda — ticker hanya menampilkan 2 event pertama (Urutan terkecil), jadi atur Urutan event jadi 0 atau 1 supaya muncul di ticker.</p>' +
     '<div class="card"><ul class="list">' + (items.length ? items.map((b) => {
       const dateRange = (b.starts_at || b.ends_at)
         ? 'Berlaku: ' + (b.starts_at ? escHtml(String(b.starts_at).slice(0, 10)) : '—') + ' – ' + (b.ends_at ? escHtml(String(b.ends_at).slice(0, 10)) : '—')
@@ -2852,7 +2867,7 @@ async function renderBanners() {
       '<div class="list-meta">' + dateRange +
       (b.link_url ? ' · <a href="' + escHtml(b.link_url) + '" target="_blank" rel="noopener">Tautan</a>' : '') +
       (b.kind === 'Banner' && (b.btn1_text || b.btn2_text) ? ' · Tombol: ' + escHtml([b.btn1_text, b.btn2_text].filter(Boolean).join(' / ')) : '') +
-      ' · Urutan: ' + (b.sort_order || 0) + '</div></div>' +
+      ' · Urutan: ' + (b.sort_order || 0) + (b.kind === 'Banner' ? ' · Penempatan: ' + escHtml(placementLabel(b.placement)) : '') + '</div></div>' +
       '<div class="list-actions">' +
       '<label class="switch" title="Aktif / nonaktif"><input type="checkbox" data-toggle-banner="' + b.id + '"' + (b.active ? ' checked' : '') + '><span class="slider"></span></label>' +
       '<button class="btn btn-small btn-ghost" type="button" data-edit-banner="' + b.id + '">Edit</button>' +
@@ -2890,6 +2905,134 @@ async function renderBanners() {
   }));
 }
 
+/* ============================================================
+   Tampilan Situs (#/tampilan) — latar + teks + pengaturan situs
+   ============================================================ */
+/* Teks situs yang bisa diubah admin — kunci harus sama dengan
+   data-site-text di index.html situs Nara. */
+const SITE_TEXT_KEYS = [
+  { key: 'text.home.trending', label: 'Beranda — judul seksi pertama', def: 'Trending Minggu Ini' },
+  { key: 'text.home.new', label: 'Beranda — judul seksi kedua', def: 'Novel Terbaru' },
+  { key: 'text.home.top', label: 'Beranda — judul seksi ketiga', def: 'Peringkat Teratas' },
+  { key: 'text.page.jelajahi', label: 'Halaman — judul "Jelajahi Novel"', def: 'Jelajahi Novel' },
+  { key: 'text.page.peringkat', label: 'Halaman — judul "Peringkat Novel"', def: 'Peringkat Novel' },
+  { key: 'text.page.event', label: 'Halaman — judul "Semua Event"', def: 'Semua Event' },
+  { key: 'text.page.tulis', label: 'Halaman — judul "Tulis Novel"', def: 'Tulis Novel' },
+  { key: 'text.page.perpustakaan', label: 'Halaman — judul "Perpustakaan Saya"', def: 'Perpustakaan Saya' },
+  { key: 'text.page.akun', label: 'Halaman — judul "Akun & Pengaturan"', def: 'Akun & Pengaturan' },
+  { key: 'text.ticker.label', label: 'Ticker — label kecil di beranda', def: 'INFO' },
+  { key: 'text.site.tagline', label: 'Footer — kalimat pembuka', def: 'Platform baca & tulis novel oleh SB_Media' },
+];
+
+async function renderSiteAppearance() {
+  const app = $('#app');
+  const settings = await api('/settings');
+  const get = (k) => (settings && settings[k] != null ? settings[k] : '');
+  const bgDesktop = String(get('bg_desktop') || '');
+  const bgMobile = String(get('bg_mobile') || '');
+  const otherKeys = Object.keys(settings || {}).filter((k) => k !== 'bg_desktop' && k !== 'bg_mobile' && !SITE_TEXT_KEYS.some((t) => t.key === k));
+  app.innerHTML = pageHead('Tampilan Situs', 'Latar, teks, dan pengaturan lain yang tampil di website', '') + siteGuard() +
+  '<div class="card"><h3>Gambar latar situs</h3>' +
+  '<p class="muted">Latar polos situs diganti gambar pilihanmu. <b>PC</b> tampil di layar lebar (komputer/tablet), <b>Ponsel</b> tampil di HP — jadi gambar yang cocok di HP tidak terpotong di PC dan sebaliknya. Kalau hanya satu yang diisi, gambar itu dipakai di keduanya. Pilih gambar yang tidak terlalu ramai supaya teks tetap terbaca.</p>' +
+  ['desktop', 'mobile'].map((dev) => {
+    const key = dev === 'desktop' ? 'bg_desktop' : 'bg_mobile';
+    const cur = dev === 'desktop' ? bgDesktop : bgMobile;
+    const label = dev === 'desktop' ? 'PC (layar lebar)' : 'Ponsel (layar kecil)';
+    return '<div class="form-field"><label>' + label + ' — unggah gambar<input type="file" id="bgFile-' + dev + '" accept="image/jpeg,image/png,image/webp,image/gif"></label>' +
+    '<div id="bgPreview-' + dev + '" style="margin-top:6px">' + (cur ? '<img src="' + escHtml(cur) + '" alt="" style="max-width:100%;max-height:160px;border-radius:8px">' : '<span class="muted">Belum ada gambar — situs pakai latar polos.</span>') + '</div>' +
+    '<p class="muted" id="bgStatus-' + dev + '">Pilih gambar — otomatis diunggah dan langsung dipakai situs. Maks ~3,5 MB.</p>' +
+    (cur ? '<button class="btn btn-small btn-ghost" type="button" data-bg-clear="' + key + '">Hapus latar ' + label + ' (kembali polos)</button>' : '') +
+    '</div>';
+  }).join('') + '</div>' +
+  '<div class="card"><h3>Teks di website</h3>' +
+  '<p class="muted">Ubah judul dan kalimat yang tampil di situs. Kosongkan untuk kembali ke teks bawaan.</p>' +
+  '<form id="siteTextsForm">' +
+  SITE_TEXT_KEYS.map((t) => {
+    const cur = get(t.key);
+    const shown = typeof cur === 'string' && cur ? cur : t.def;
+    const isCustom = typeof cur === 'string' && cur !== '' && cur !== t.def;
+    return '<div class="form-field"><label>' + escHtml(t.label) + '<input name="' + escHtml(t.key) + '" value="' + escHtml(shown) + '" placeholder="' + escHtml(t.def) + '"></label>' +
+    (isCustom ? '<span class="muted">Diubah dari bawaan — kosongkan lalu simpan untuk kembali ke bawaan.</span>' : '') + '</div>';
+  }).join('') +
+  '<div class="modal-actions"><button type="submit" class="btn">Simpan semua teks</button></div></form></div>' +
+  '<div class="card"><h3>Semua pengaturan</h3>' +
+  '<p class="muted">Daftar lengkap kunci pengaturan situs (termasuk yang belum punya editor khusus di atas). Kunci baru yang ditambahkan di sini akan dibaca situs bila kodenya mengenalinya.</p>' +
+  (otherKeys.length ? '<ul class="list">' + otherKeys.map((k) => '<li><div class="list-body"><div class="list-title">' + escHtml(k) + '</div><div>' + escHtml(typeof settings[k] === 'string' ? settings[k] : JSON.stringify(settings[k])) + '</div></div><div class="list-actions"><button class="btn btn-small btn-danger" type="button" data-setting-del="' + escHtml(k) + '">Hapus</button></div></li>').join('') + '</ul>' : '<p class="empty">Tidak ada pengaturan lain.</p>') +
+  '<form id="settingAddForm" style="margin-top:12px"><div class="form-grid"><div class="form-field"><label>Kunci baru<input name="key" required placeholder="cth. text.home.judul"></label></div><div class="form-field"><label>Nilai<input name="value" required placeholder="cth. Judul Baru"></label></div></div><div class="modal-actions"><button type="submit" class="btn">Tambah pengaturan</button></div></form></div>';
+
+  /* Unggah latar: pilih file -> unggah -> simpan sebagai pengaturan. */
+  ['desktop', 'mobile'].forEach((dev) => {
+    const key = dev === 'desktop' ? 'bg_desktop' : 'bg_mobile';
+    const input = $('#bgFile-' + dev);
+    if (!input) return;
+    input.addEventListener('change', async () => {
+      const f = input.files && input.files[0];
+      if (!f) return;
+      const statusEl = $('#bgStatus-' + dev);
+      const previewEl = $('#bgPreview-' + dev);
+      if (f.size > 3500000) { if (statusEl) statusEl.textContent = 'Gambar terlalu besar — maks ~3,5 MB.'; return; }
+      const reader = new FileReader();
+      reader.onload = async () => {
+        const dataUrl = String(reader.result || '');
+        if (previewEl) previewEl.innerHTML = '<img src="' + escHtml(dataUrl) + '" alt="" style="max-width:100%;max-height:160px;border-radius:8px">';
+        if (statusEl) statusEl.textContent = 'Mengunggah ' + f.name + '…';
+        try {
+          const b64 = (dataUrl.split(',')[1] || '');
+          const r = await api('/uploads', { method: 'POST', body: { filename: f.name, content_type: f.type, data: b64, bucket: 'covers', prefix: 'backgrounds/' } });
+          const url = r && r.url;
+          if (!url) throw new Error('Server tidak mengembalikan URL gambar.');
+          await api('/settings', { method: 'PUT', body: { key, value: url } });
+          if (statusEl) statusEl.textContent = 'Latar ' + (dev === 'desktop' ? 'PC' : 'ponsel') + ' disimpan — langsung tampil di situs.';
+          toast('Latar situs disimpan.');
+          renderSiteAppearance();
+        } catch (err) {
+          if (statusEl) statusEl.textContent = 'Gagal: ' + err.message;
+        }
+      };
+      reader.readAsDataURL(f);
+    });
+  });
+  $$('[data-bg-clear]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      await api('/settings/' + encodeURIComponent(b.dataset.bgClear), { method: 'DELETE' });
+      toast('Latar dihapus — situs kembali polos.');
+      renderSiteAppearance();
+    } catch (e) { toast('Gagal menghapus: ' + e.message, true); }
+  }));
+  $('#siteTextsForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      for (const t of SITE_TEXT_KEYS) {
+        const v = String(fd.get(t.key) || '').trim();
+        if (!v || v === t.def) {
+          if (get(t.key)) await api('/settings/' + encodeURIComponent(t.key), { method: 'DELETE' });
+        } else {
+          await api('/settings', { method: 'PUT', body: { key: t.key, value: v } });
+        }
+      }
+      toast('Teks situs disimpan.');
+      renderSiteAppearance();
+    } catch (err) { toast('Gagal menyimpan teks: ' + err.message, true); }
+  });
+  $$('[data-setting-del]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      await api('/settings/' + encodeURIComponent(b.dataset.settingDel), { method: 'DELETE' });
+      toast('Pengaturan dihapus.');
+      renderSiteAppearance();
+    } catch (e) { toast('Gagal menghapus: ' + e.message, true); }
+  }));
+  $('#settingAddForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api('/settings', { method: 'PUT', body: { key: String(fd.get('key') || '').trim(), value: String(fd.get('value') || '') } });
+      toast('Pengaturan ditambahkan.');
+      renderSiteAppearance();
+    } catch (err) { toast('Gagal menambah: ' + err.message, true); }
+  });
+}
+
 /* '2026-12-01' -> '2026-12-01T00:00' supaya bisa diisi ke input
    datetime-local; nilai datetime penuh dibiarkan apa adanya. */
 function toDatetimeLocal(v) {
@@ -2904,6 +3047,21 @@ function toDatetimeLocal(v) {
    event = isi (judul + isi tampil di halaman Event dan sebagai teks
    berjalan/ticker di beranda). */
 const BANNER_TARGET_OPTIONS = ['beranda', 'jelajahi', 'peringkat', 'event', 'tulis', 'perpustakaan', 'akun'];
+/* Penempatan banner — di mana banner tampil di situs. */
+const BANNER_PLACEMENT_OPTIONS = [
+  ['home', 'Beranda — carousel utama'],
+  ['home-2', 'Beranda 2 — banner kedua di beranda'],
+  ['jelajahi', 'Jelajahi — gambar header halaman'],
+  ['peringkat', 'Peringkat — gambar header halaman'],
+  ['tulis', 'Tulis — gambar header halaman'],
+  ['perpustakaan', 'Perpustakaan — gambar header halaman'],
+  ['akun', 'Akun — gambar header halaman'],
+  ['event', 'Event — gambar header halaman'],
+];
+function placementLabel(pl) {
+  const f = BANNER_PLACEMENT_OPTIONS.find((x) => x[0] === pl);
+  return f ? f[1] : (pl || 'home');
+}
 function showBannerForm(item) {
   const isEdit = !!item;
   const curKind = isEdit ? item.kind : 'Banner';
@@ -2919,6 +3077,9 @@ function showBannerForm(item) {
     '<div class="form-field"><label>Urutan tampil<input name="sort_order" type="number" min="0" step="1" value="' + (item ? (item.sort_order || 0) : 0) + '"></label></div>' +
     '</div>' +
     '<div data-kind-section="Banner">' +
+    '<div class="form-field"><label>Penempatan — di mana banner ini tampil<select name="placement">' +
+    BANNER_PLACEMENT_OPTIONS.map((o) => '<option value="' + o[0] + '"' + ((item ? (item.placement || 'home') : 'home') === o[0] ? ' selected' : '') + '>' + o[1] + '</option>').join('') +
+    '</select></label><p class="muted">Beranda 2 = banner kedua di bawah "Novel Terbaru". Gambar header = gambar besar di atas halaman terkait (menggantikan gambar bawaan situs).</p></div>' +
     '<div class="form-field"><label>Lencana (teks kecil di atas judul)<input name="badge" value="' + escHtml(item ? item.badge : '') + '" placeholder="cth. ★ EVENT UTAMA • SETIAP 3 BULAN"></label></div>' +
     '<div class="form-field"><label>Subjudul<textarea name="subtitle" rows="2" placeholder="cth. Juara 1 Rp 5.000.000 + Kontrak Penerbitan SB_Media.">' + escHtml(item ? item.subtitle : '') + '</textarea></label></div>' +
     '<div class="form-field"><label>Gambar banner — unggah langsung dari perangkat<input type="file" id="bannerImgFile" accept="image/jpeg,image/png,image/webp,image/gif"></label>' +
@@ -2991,6 +3152,7 @@ function showBannerForm(item) {
     const kind = isEdit ? item.kind : fd.get('kind');
     const body = {
       kind,
+      placement: fd.get('placement') || 'home',
       title: fd.get('title'),
       badge: fd.get('badge') || '',
       subtitle: fd.get('subtitle') || '',
