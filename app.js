@@ -123,6 +123,7 @@ function clearSession() { localStorage.removeItem(SESSION_KEY); }
      POST /chat/:id/delete|mute
      PATCH/DELETE /sites/:slug/novels/:id  -> edit/hapus novel
      DELETE /sites/:slug/authors/:id       -> hapus penulis
+     POST /sites/:slug/authors/:id/block|unblock -> blokir/buka blokir penulis
      POST /sites/:slug/coins/grant         -> beri koin/diamond gratis
      GET  /sites/:slug/table/author_royalties -> royalti penulis
      GET  /reports?site=    -> laporan situs
@@ -246,6 +247,9 @@ async function api(path, options) {
     if (path === '/coins/grant') {
       return call('/sites/' + slug + '/coins/grant', { method: 'POST', body: opts.body || {} });
     }
+    if (path.startsWith('/authors/') && (path.endsWith('/block') || path.endsWith('/unblock'))) {
+      return call('/sites/' + slug + path, { method: 'POST', body: opts.body || {} });
+    }
   }
   if (method === 'PATCH') {
     if (path.startsWith('/novels/')) {
@@ -304,6 +308,9 @@ function normAuthor(a) {
        Sistem VIP dibangun terpisah (chat Nara Novel) — jangan duplikasi. */
     vip_level: a.vip_level || a.vipLevel || '',
     vip_frame: a.vip_frame || a.vipFrame || '',
+    is_banned: !!a.is_banned,
+    banned_reason: a.banned_reason || '',
+    banned_at: a.banned_at || null,
   });
 }
 function normContract(c) {
@@ -649,7 +656,7 @@ function statusBadge(status) {
   const map = {
     'Berlanjut': 'badge-green', 'Tamat': 'badge-blue', 'Hiatus': 'badge-amber',
     'pending': 'badge-amber', 'baru': 'badge-red', 'disetujui': 'badge-green',
-    'ditolak': 'badge-red', 'selesai': 'badge-green',
+    'ditolak': 'badge-red', 'selesai': 'badge-green', 'Diblokir': 'badge-red',
     'Penulis Nara': 'badge-blue', 'Penulis Lepas': 'badge-gray', 'Pembaca': 'badge-gray',
   };
   return '<span class="badge ' + (map[status] || 'badge-gray') + '">' + escHtml(status) + '</span>';
@@ -960,14 +967,18 @@ async function renderAuthors() {
       const stats = authorNovelStats(a, novels);
       const novelCount = a.novels > 0 ? a.novels : stats.novels;
       const totalReads = a.reads > 0 ? a.reads : stats.reads;
-      return '<tr><td><strong>' + escHtml(a.name) + '</strong></td><td>@' + escHtml(a.username) + '</td>' +
+      return '<tr><td><strong>' + escHtml(a.name) + '</strong>' +
+      (a.is_banned ? ' <span class="badge badge-red">Diblokir</span>' : '') + '</td><td>@' + escHtml(a.username) + '</td>' +
       '<td class="num">' + novelCount + '</td><td class="num">' + fmtNum(totalReads) + '</td>' +
       '<td>' + statusBadge(a.label) + '</td>' +
       '<td>' + (a.vip_level
         ? '<span class="badge badge-amber">VIP ' + escHtml(a.vip_level) + '</span>' + (a.vip_frame ? '<br><small>' + escHtml(a.vip_frame) + '</small>' : '')
         : '<span class="muted">—</span>') + '</td>' +
       '<td>' + escHtml(a.joined) + '</td>' +
-      '<td><button class="btn btn-small btn-danger" type="button" data-del-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Hapus</button></td></tr>';
+      '<td>' + (a.is_banned
+        ? '<button class="btn btn-small btn-success" type="button" data-unblock-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Buka Blokir</button> '
+        : '<button class="btn btn-small btn-danger" type="button" data-block-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Blokir</button> ') +
+      '<button class="btn btn-small btn-danger" type="button" data-del-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Hapus</button></td></tr>';
     }).join('') +
     '</tbody></table></div></div>' +
     notice('Label: <strong>Penulis Nara</strong> = penulis kontrak Nara Novel, ' +
@@ -975,12 +986,14 @@ async function renderAuthors() {
     'Kolom VIP hanya menampilkan level/frame VIP penulis bila ada di data situs — sistem VIP dikelola terpisah, bukan dari sini.', 'penulis-label');
 
   $$('[data-del-author]').forEach((b) => b.addEventListener('click', () => showAuthorDeleteConfirm(b)));
+  $$('[data-block-author]').forEach((b) => b.addEventListener('click', () => showAuthorBlockConfirm(b)));
+  $$('[data-unblock-author]').forEach((b) => b.addEventListener('click', () => showAuthorUnblockConfirm(b)));
 }
 
 /* Konfirmasi hapus penulis — WAJIB untuk aksi destruktif. Novel
    mereka TETAP ADA (penulis jadi kosong); yang ikut terhapus hanya
-   data milik penulis itu. TIDAK ada tombol Blokir: authors tidak
-   punya kolom status/banned — blokir butuh keputusan migrasi. */
+   data milik penulis itu. Untuk blokir (tanpa hapus), pakai
+   showAuthorBlockConfirm di bawah — kolom authors.is_banned. */
 function showAuthorDeleteConfirm(btn) {
   const id = btn.dataset.delAuthor;
   const name = btn.dataset.authorName || '';
@@ -1004,6 +1017,60 @@ function showAuthorDeleteConfirm(btn) {
       renderAuthors();
     } catch (err) {
       toast('Gagal menghapus penulis: ' + err.message, true);
+    }
+  });
+}
+
+/* Konfirmasi blokir penulis — alasan WAJIB. Penulis yang diblokir
+   tetap ada (novelnya tetap ada); statusnya is_banned = true. */
+function showAuthorBlockConfirm(btn) {
+  const id = btn.dataset.blockAuthor;
+  const name = btn.dataset.authorName || '';
+  const username = btn.dataset.authorUsername || '';
+  const label = name + (username ? ' (@' + username + ')' : '');
+  openModal('Blokir Penulis — ' + (name || username || id),
+    '<form id="blockAuthorForm">' +
+    '<p>Yakin ingin memblokir penulis <strong>' + escHtml(label) + '</strong>?</p>' +
+    '<div class="form-field"><label>Alasan blokir<textarea name="reason" rows="3" required placeholder="cth. Melanggar Syarat Layanan: spam di chat."></textarea></label></div>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelBlockAuthor">Batal</button>' +
+    '<button type="submit" class="btn btn-danger">Blokir Penulis</button></div></form>');
+  $('#cancelBlockAuthor').addEventListener('click', closeModal);
+  $('#blockAuthorForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const reason = String(new FormData(e.target).get('reason') || '').trim();
+    if (!reason) { toast('Alasan blokir wajib diisi.', true); return; }
+    try {
+      await api('/authors/' + id + '/block', { method: 'POST', body: { reason } });
+      closeModal();
+      toast('Penulis "' + (name || username || id) + '" diblokir.');
+      renderAuthors();
+    } catch (err) {
+      toast('Gagal memblokir penulis: ' + err.message, true);
+    }
+  });
+}
+
+/* Konfirmasi buka blokir penulis — tanpa alasan. */
+function showAuthorUnblockConfirm(btn) {
+  const id = btn.dataset.unblockAuthor;
+  const name = btn.dataset.authorName || '';
+  const username = btn.dataset.authorUsername || '';
+  const label = name + (username ? ' (@' + username + ')' : '');
+  openModal('Buka Blokir Penulis — ' + (name || username || id),
+    '<form id="unblockAuthorForm">' +
+    '<p>Yakin ingin membuka blokir penulis <strong>' + escHtml(label) + '</strong>?</p>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelUnblockAuthor">Batal</button>' +
+    '<button type="submit" class="btn btn-success">Buka Blokir</button></div></form>');
+  $('#cancelUnblockAuthor').addEventListener('click', closeModal);
+  $('#unblockAuthorForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/authors/' + id + '/unblock', { method: 'POST', body: {} });
+      closeModal();
+      toast('Blokir penulis "' + (name || username || id) + '" dibuka.');
+      renderAuthors();
+    } catch (err) {
+      toast('Gagal membuka blokir penulis: ' + err.message, true);
     }
   });
 }

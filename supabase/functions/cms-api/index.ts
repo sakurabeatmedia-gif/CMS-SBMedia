@@ -1595,8 +1595,9 @@ async function handle(req: Request): Promise<Response> {
     // Novel mereka SELAMAT (author_id ON DELETE SET NULL); dompet +
     // riwayat koin + kontrak + chat ikut CASCADE — itu semantik yang
     // sudah dipakai Nara Novel sendiri di admin_delete_author.
-    // TIDAK ada blokir penulis di sini: tabel authors tidak punya kolom
-    // status/banned.
+    // Blokir penulis BUKAN di sini, melainkan di rute
+    // POST /sites/:slug/authors/:id/block|unblock di bawah
+    // (kolom authors.is_banned / banned_reason / banned_at).
     if (
       method === "DELETE" && parts.length === 4 && parts[0] === "sites" &&
       parts[2] === "authors"
@@ -1675,6 +1676,110 @@ async function handle(req: Request): Promise<Response> {
         deleted: id,
         novels_kept: novelsKept,
       });
+    }
+
+    // ----- POST /sites/:slug/authors/:id/block | /unblock — blokir/buka blokir penulis -----
+    // Kolom di tabel authors (migrasi Nara): is_banned boolean,
+    // banned_reason text, banned_at timestamptz. Bila migrasi belum
+    // dijalankan di Nara, PATCH gagal dan dijawab 501 yang jujur —
+    // jangan klaim sukses.
+    if (
+      method === "POST" && parts.length === 5 && parts[0] === "sites" &&
+      parts[2] === "authors" &&
+      (parts[4] === "block" || parts[4] === "unblock")
+    ) {
+      const slug = parts[1];
+      const id = parts[3];
+      const isBlock = parts[4] === "block";
+      // (a) Penulis harus ada.
+      const found = await proxyToSite(
+        slug,
+        "authors",
+        `select=id,username,display_name,is_banned&id=eq.${
+          encodeURIComponent(id)
+        }`,
+        "GET",
+        null,
+      );
+      if (found.status >= 400) {
+        return found.status === 404
+          ? err(req, 404, "Penulis tidak ditemukan.")
+          : json(req, found.status, {
+            ok: false,
+            error: "Gagal memeriksa penulis.",
+            data: found.data,
+          });
+      }
+      const authorRow = (Array.isArray(found.data) ? found.data[0] : undefined) as
+        | Record<string, unknown>
+        | undefined;
+      if (!authorRow) return err(req, 404, "Penulis tidak ditemukan.");
+      const username = String(authorRow.username ?? "");
+      const displayName = String(authorRow.display_name ?? "");
+      // (b) Alasan wajib untuk blokir.
+      let reason = "";
+      if (isBlock) {
+        const body = await readJsonBody(req);
+        reason = String(body.reason ?? "").trim();
+        if (!reason) {
+          return err(req, 400, "Alasan blokir wajib diisi.");
+        }
+      }
+      // (c) PATCH status blokir.
+      const patch = isBlock
+        ? {
+          is_banned: true,
+          banned_reason: reason,
+          banned_at: new Date().toISOString(),
+        }
+        : { is_banned: false, banned_reason: null, banned_at: null };
+      const upd = await proxyToSite(
+        slug,
+        "authors",
+        `id=eq.${encodeURIComponent(id)}`,
+        "PATCH",
+        patch,
+      );
+      if (upd.status >= 400) {
+        // Kolom belum ada di Nara (migrasi belum dijalankan):
+        // PostgREST menolak kolom tak dikenal (PGRST204 / 400).
+        // Penulis baru saja terverifikasi ada, jadi 404 di sini pun
+        // berarti tabel/kolom belum tersedia, bukan penulis hilang.
+        const msg = JSON.stringify(upd.data ?? "");
+        if (
+          upd.status === 404 ||
+          /is_banned|banned_reason|banned_at|column.*does not exist|PGRST204/i
+            .test(msg)
+        ) {
+          return err(
+            req,
+            501,
+            "Fitur blokir penulis belum tersedia di situs ini (kolom is_banned belum ada di tabel authors — migrasi belum dijalankan).",
+          );
+        }
+        return json(req, upd.status, {
+          ok: false,
+          error: isBlock
+            ? "Gagal memblokir penulis."
+            : "Gagal membuka blokir penulis.",
+          data: upd.data,
+        });
+      }
+      const author = (Array.isArray(upd.data) ? upd.data[0] : upd.data) as
+        | Record<string, unknown>
+        | undefined;
+      // (d) Audit + respons.
+      await writeAudit({
+        admin_email: admin.email,
+        action: isBlock ? "author.block" : "author.unblock",
+        site_slug: slug,
+        target_type: "author",
+        target_id: id,
+        detail: isBlock
+          ? { username, display_name: displayName, reason }
+          : { username, display_name: displayName },
+      });
+      return json(req, 200, { ok: true, author: author ?? authorRow });
     }
 
     // ----- POST /sites/:slug/coins/grant — beri koin/diamond gratis -----
