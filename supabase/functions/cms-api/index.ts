@@ -1704,6 +1704,27 @@ async function handle(req: Request): Promise<Response> {
             "GET",
             null,
           );
+          // Kontrak yang disetujui per penulis — untuk kolom Label.
+          // (Dulu label tidak pernah dihitung di sini, jadi frontend
+          // selalu jatuh ke 'Penulis Lepas', termasuk penulis yang
+          // sudah dikontrak.)
+          const contracted = new Set<string>();
+          try {
+            const contractsRes = await proxyToSite(
+              slug,
+              "contract_applications",
+              "select=author_id&status=eq.approved&limit=1000",
+              "GET",
+              null,
+            );
+            if (Array.isArray(contractsRes.data)) {
+              for (const c of contractsRes.data as Record<string, unknown>[]) {
+                if (c.author_id != null) contracted.add(String(c.author_id));
+              }
+            }
+          } catch (_e) {
+            /* Label jatuh ke hitungan novel bila cek kontrak gagal. */
+          }
           if (Array.isArray(novelsRes.data)) {
             const novels = novelsRes.data as Record<string, unknown>[];
             const enriched = rows.map((a) => {
@@ -1713,6 +1734,8 @@ async function handle(req: Request): Promise<Response> {
                   (String(n.author_name) === String(a.display_name ?? "") ||
                     String(n.author_name) === String(a.username ?? "")))
               );
+              const isAdmin = String(a.email ?? "").toLowerCase() ===
+                adminEmail().toLowerCase();
               return {
                 ...a,
                 novel_count: mine.length,
@@ -1720,6 +1743,16 @@ async function handle(req: Request): Promise<Response> {
                   (sum, n) => sum + (Number(n.read_count) || 0),
                   0,
                 ),
+                // Label mengikuti aturan lencana situs Nara: kontrak
+                // disetujui = Penulis Nara; punya novel tanpa kontrak
+                // = Penulis Lepas; tanpa novel = Pembaca; admin = Admin.
+                label: isAdmin
+                  ? "Admin"
+                  : contracted.has(String(a.id))
+                  ? "Penulis Nara"
+                  : mine.length > 0
+                  ? "Penulis Lepas"
+                  : "Pembaca",
               };
             });
             return json(req, status, { ok: true, data: enriched });

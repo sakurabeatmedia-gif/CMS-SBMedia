@@ -965,7 +965,7 @@ function statusBadge(status) {
     'Berlanjut': 'badge-green', 'Tamat': 'badge-blue', 'Hiatus': 'badge-amber',
     'pending': 'badge-amber', 'baru': 'badge-red', 'disetujui': 'badge-green',
     'ditolak': 'badge-red', 'selesai': 'badge-green', 'Diblokir': 'badge-red',
-    'Penulis Nara': 'badge-blue', 'Penulis Lepas': 'badge-gray', 'Pembaca': 'badge-gray',
+    'Penulis Nara': 'badge-blue', 'Penulis Lepas': 'badge-gray', 'Pembaca': 'badge-gray', 'Admin': 'badge-red',
     /* Status moderasi 'suspended' — amber, dibedakan dari 'ditolak'
        (merah). Label tampil 'Ditangguhkan', bukan kode mentah. */
     'suspended': 'badge-amber', 'Ditangguhkan': 'badge-amber',
@@ -2068,7 +2068,8 @@ async function renderContracts() {
     (done.length ? '<div class="card"><div class="card-head"><h2>Sudah diputuskan</h2></div><ul class="list">' + done.map((c) =>
       '<li><div class="list-body"><div class="list-title">' + escHtml(c.novel) + ' — ' + escHtml(c.author) + '</div>' +
       '<div class="list-meta">' + (c.reason ? 'Alasan: ' + escHtml(c.reason) : 'Diajukan ' + escHtml(c.submitted)) + '</div></div>' +
-      statusBadge(c.status) + '</li>').join('') + '</ul></div>' : '');
+      statusBadge(c.status) +
+      (c.status === 'disetujui' ? ' <div class="list-actions"><button class="btn btn-small btn-danger" type="button" data-revoke="' + c.id + '">Cabut Kontrak</button></div>' : '') + '</li>').join('') + '</ul></div>' : '');
 
   $$('[data-approve]').forEach((b) => b.addEventListener('click', async () => {
     try {
@@ -2082,19 +2083,43 @@ async function renderContracts() {
   $$('[data-reject]').forEach((b) => b.addEventListener('click', () => {
     const c = contracts.find((x) => x.id === b.dataset.reject);
     openModal('Tolak Kontrak — ' + (c ? c.novel : ''),
-      '<form id="rejectForm"><div class="form-field"><label>Alasan penolakan<textarea name="reason" rows="3" required placeholder="cth. Retensi pembaca di bawah standar kontrak."></textarea></label></div>' +
+      '<form id="rejectForm"><div class="form-field"><label>Alasan penolakan<textarea name="review_note" rows="3" required placeholder="cth. Retensi pembaca di bawah standar kontrak."></textarea></label></div>' +
       '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelReject">Batal</button>' +
       '<button type="submit" class="btn btn-danger">Tolak Kontrak</button></div></form>');
     $('#cancelReject').addEventListener('click', closeModal);
     $('#rejectForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       try {
-        await api('/contracts/' + b.dataset.reject + '/reject', { method: 'POST', body: { reason: new FormData(e.target).get('reason') } });
+        await api('/contracts/' + b.dataset.reject + '/reject', { method: 'POST', body: { review_note: new FormData(e.target).get('review_note') } });
         closeModal();
         toast('Kontrak ditolak.');
         renderContracts();
       } catch (err) {
         toast('Gagal menolak kontrak: ' + err.message, true);
+      }
+    });
+  }));
+  /* Cabut kontrak yang SUDAH disetujui (mis. kontrak uji coba selesai
+     atau pemberian yang keliru) — memakai rute tolak yang sama; alasan
+     boleh kosong. */
+  $$('[data-revoke]').forEach((b) => b.addEventListener('click', () => {
+    const c = contracts.find((x) => x.id === b.dataset.revoke);
+    openModal('Cabut Kontrak — ' + (c ? c.novel : ''),
+      '<form id="revokeForm"><p>Kontrak <strong>' + escHtml(c ? c.novel : '') + '</strong> (' + escHtml(c ? c.author : '') + ') akan dicabut: status jadi <strong>ditolak</strong>, lencana Penulis Kontrak penulis hilang, dan novel bisa diajukan kontrak lagi.</p>' +
+      '<div class="form-field"><label>Alasan pencabutan (opsional)<textarea name="review_note" rows="3" placeholder="cth. Kontrak uji coba selesai."></textarea></label></div>' +
+      '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelRevoke">Batal</button>' +
+      '<button type="submit" class="btn btn-danger">Cabut Kontrak</button></div></form>');
+    $('#cancelRevoke').addEventListener('click', closeModal);
+    $('#revokeForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const note = String(new FormData(e.target).get('review_note') || '').trim();
+      try {
+        await api('/contracts/' + b.dataset.revoke + '/reject', { method: 'POST', body: { review_note: note || undefined } });
+        closeModal();
+        toast('Kontrak dicabut.');
+        renderContracts();
+      } catch (err) {
+        toast('Gagal mencabut kontrak: ' + err.message, true);
       }
     });
   }));
