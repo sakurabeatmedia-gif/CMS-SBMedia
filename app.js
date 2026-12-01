@@ -1189,6 +1189,23 @@ async function renderNovelDetail(id) {
   const list = (Array.isArray(chapters) ? chapters : []).slice()
     .sort((a, b) => (a.chapter_number || 0) - (b.chapter_number || 0));
   const totalBab = chapters === null ? novel.chapters : list.length;
+  /* Nilai awal kolom harga massal = harga yang PALING BANYAK dipakai
+     bab berbayar saat ini (bukan default 3). Diambil dari data bab
+     yang tersimpan, jadi tetap benar setelah muat ulang halaman —
+     klik Terapkan ulang menerapkan harga yang sama, bukan kembali
+     ke 3. Seri: harga bab berbayar pertama (Bab 6). */
+  const paidPriceCounts = new Map();
+  list
+    .filter((c) => (c.chapter_number || 0) >= 6 && c.coin_price != null)
+    .forEach((c) => {
+      const p = Number(c.coin_price);
+      paidPriceCounts.set(p, (paidPriceCounts.get(p) || 0) + 1);
+    });
+  let bulkDefault = lastBulkPrice;
+  let bulkBest = -1;
+  paidPriceCounts.forEach((n, p) => {
+    if (n > bulkBest) { bulkBest = n; bulkDefault = p; }
+  });
   const suspended = novel.status === 'suspended';
   const chapterPriceLabel = (c) => {
     if (c.coin_price == null) return '–';
@@ -1224,7 +1241,7 @@ async function renderNovelDetail(id) {
       ? '<p class="empty">Daftar bab gagal dimuat: ' + escHtml(chaptersError) + '</p>'
       : (list.length === 0
         ? '<p class="empty">Belum ada bab.</p>'
-        : '<div class="bulk-price"><label>Harga semua bab berbayar (Bab 6 ke atas): <input type="number" id="bulkPrice" min="1" max="10" value="' + lastBulkPrice + '" style="width:64px"> koin</label> <button class="btn btn-small" id="btnBulkPrice" type="button">Terapkan ke semua bab berbayar</button> <small class="muted">Bab 1–5 selalu gratis. 1 koin = Rp100.</small></div>' +
+        : '<div class="bulk-price"><label>Harga semua bab berbayar (Bab 6 ke atas): <input type="number" id="bulkPrice" min="1" max="10" value="' + bulkDefault + '" style="width:64px"> koin</label> <button class="btn btn-small" id="btnBulkPrice" type="button">Terapkan ke semua bab berbayar</button> <small class="muted">Bab 1–5 selalu gratis. 1 koin = Rp100.</small></div>' +
           '<div class="table-wrap"><table><thead><tr><th>Bab</th><th>Judul</th><th>Status</th><th class="num">Harga</th><th class="num">Jumlah kata</th><th>Aksi</th></tr></thead><tbody>' +
           list.map((c) =>
             '<tr><td>Bab ' + (c.chapter_number != null ? c.chapter_number : '–') + '</td>' +
@@ -2468,7 +2485,7 @@ async function renderBanners() {
   bannerCache = items;
   app.innerHTML = pageHead('Banner & Event', fmtNum(items.length) + ' banner/event terdaftar', '<button class="btn" id="btnAddBanner" type="button">Tambah Banner / Event</button>') +
     siteGuard() +
-    '<p class="muted">Banner tampil di beranda situs. Event yang aktif tampil di halaman Event dan sebagai teks berjalan (ticker) di beranda — judul + isi event ikut terbaca di ticker.</p>' +
+    '<p class="muted">Banner tampil di beranda situs. Event yang aktif tampil di halaman Event dan sebagai teks berjalan (ticker) di beranda — ticker hanya menampilkan 2 event pertama (Urutan terkecil), jadi atur Urutan event jadi 0 atau 1 supaya muncul di ticker.</p>' +
     '<div class="card"><ul class="list">' + (items.length ? items.map((b) => {
       const dateRange = (b.starts_at || b.ends_at)
         ? 'Berlaku: ' + (b.starts_at ? escHtml(String(b.starts_at).slice(0, 10)) : '—') + ' – ' + (b.ends_at ? escHtml(String(b.ends_at).slice(0, 10)) : '—')
