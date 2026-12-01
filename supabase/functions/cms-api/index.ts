@@ -43,6 +43,7 @@ const TABLE_WHITELIST = new Set([
   "chat_messages",
   "reports",
   "coin_transactions",
+  "author_royalties",
 ]);
 
 // ---------- util ----------
@@ -472,22 +473,72 @@ async function cmsTableFetch(
   return { status: res.status, data };
 }
 
-// ---------- normalisasi defensif coin_transactions ----------
-// Skema coin_transactions BERBEDA-BEDA per situs (Nara Novel memakai
-// id/author_id/amount/source/ref_id/created_at; situs lain bisa memakai
-// nama kolom lain). JANGAN asumsikan skema situs mana pun: baris
-// dikembalikan apa adanya, dan kolom yang biasa dipakai panel CMS untuk
-// menampilkan transaksi dicatat di warnings[] bila tidak ada di baris
-// mana pun. Tidak ada crash bila kolom hilang — hanya peringatan + log.
+// Skema coin_transactions Nara Novel: id/author_id/amount/source/
+// ref_id/currency/created_at. Panel CMS menampilkan kolom
+// date/user/type/detail — kolom-kolom itu DIPETAKAN dari skema Nara
+// (bukan dihitung "yang hilang"): date <- created_at, user <-
+// author_id, type/kind <- source, detail <- ref_id ?? source.
+// Lalu user diperkaya dengan nama penulis (username/display_name)
+// lewat lookup authors; author_id asli tetap tersimpan di baris.
+// warnings hanya berisi kolom yang MASIH hilang setelah pemetaan
+// (harusnya kosong untuk skema Nara). Lookup yang gagal tidak
+// menggagalkan respons — baris kembali dengan user = author_id.
 const COIN_DISPLAY_COLUMNS = ["date", "user", "type", "detail", "amount"];
 
-function normalizeCoinRows(
+async function normalizeCoinRows(
+  site: string,
   data: unknown,
-): { rows: Record<string, unknown>[]; warnings: string[] } {
+): Promise<{ rows: Record<string, unknown>[]; warnings: string[] }> {
   if (!Array.isArray(data)) {
     return { rows: [], warnings: ["unexpected_response"] };
   }
   const rows = data as Record<string, unknown>[];
+  for (const r of rows) {
+    if (!r || typeof r !== "object") continue;
+    // Pemetaan dari skema Nara Novel ke kolom tampilan panel.
+    if (r.date === undefined || r.date === null) r.date = r.created_at ?? null;
+    if (r.user === undefined || r.user === null) r.user = r.author_id ?? null;
+    if (r.type === undefined || r.type === null) r.type = r.source ?? null;
+    if (r.kind === undefined || r.kind === null) r.kind = r.source ?? null;
+    if (r.detail === undefined || r.detail === null) {
+      r.detail = r.ref_id ?? r.source ?? null;
+    }
+    // currency dipertahankan apa adanya (koin/diamond).
+  }
+  // Perkaya user dengan nama penulis bila author_id-nya dikenal.
+  try {
+    const authorIds = [
+      ...new Set(
+        rows.map((r) => String(r.author_id ?? "")).filter(Boolean),
+      ),
+    ];
+    if (authorIds.length) {
+      const res = await proxyToSite(
+        site,
+        "authors",
+        `select=id,username,display_name&id=in.(${authorIds.join(",")})`,
+        "GET",
+        null,
+      );
+      if (res.status < 400 && Array.isArray(res.data)) {
+        const names = new Map<string, string>();
+        for (const a of res.data as Record<string, unknown>[]) {
+          const label = String(a.display_name ?? a.username ?? "").trim();
+          if (label) names.set(String(a.id), label);
+        }
+        for (const r of rows) {
+          const label = names.get(String(r.author_id ?? ""));
+          // author_id asli tetap ada di baris; user diganti nama bila ketemu.
+          if (label) r.user = label;
+        }
+      }
+    }
+  } catch (e) {
+    console.error(
+      "[cms-api] enrich nama penulis koin gagal, pakai author_id mentah:",
+      e,
+    );
+  }
   const present = new Set<string>();
   for (const r of rows) {
     if (r && typeof r === "object") {
@@ -497,7 +548,7 @@ function normalizeCoinRows(
   const missing = COIN_DISPLAY_COLUMNS.filter((c) => !present.has(c));
   if (missing.length) {
     console.log(
-      "[cms-api] coin_transactions: kolom tidak ada di baris mana pun:",
+      "[cms-api] coin_transactions: kolom masih hilang setelah pemetaan:",
       missing.join(", "),
       "| kolom yang ada:",
       [...present].join(", ") || "(tidak ada baris)",
@@ -636,12 +687,18 @@ async function proxyToSite(
     "Content-Type": "application/json",
   };
   if (method === "GET") headers["Prefer"] = "count=exact";
+  // PATCH/POST/DELETE: minta representasi baris kembali supaya pemanggil
+  // bisa memakai hasilnya (mis. PATCH novel -> novel hasil edit).
+  // Tanpa ini PostgREST mengembalikan 204 tanpa body.
+  if (method !== "GET") headers["Prefer"] = "return=representation";
   let res: Response;
   try {
     res = await fetch(target, {
       method,
       headers,
-      body: method === "GET" ? undefined : JSON.stringify(body ?? {}),
+      body: method === "GET" || method === "DELETE"
+        ? undefined
+        : JSON.stringify(body ?? {}),
     });
   } catch (e) {
     console.error("[cms-api] proxy gagal ke", slug, table, e);
@@ -696,6 +753,79 @@ async function siteTableCount(
   } catch (e) {
     console.error("[cms-api] count gagal", slug, table, e);
     return null;
+  }
+}
+
+/**
+ * enrichContracts(site, rows): perkaya baris contract_applications
+ * dengan novel_title (dari novels.title) + author_name (dari
+ * authors.display_name ?? username). Bila lookup gagal, isi keduanya
+ * dengan null — JANGAN pernah tampilkan UUID mentah sebagai nama;
+ * frontend menampilkan '-' untuk null.
+ */
+async function enrichContracts(
+  site: string,
+  rows: Record<string, unknown>[],
+): Promise<Record<string, unknown>[]> {
+  const withNulls = (rs: Record<string, unknown>[]) =>
+    rs.map((r) => ({
+      ...r,
+      novel_title: (r.novel_title as string | null) ?? null,
+      author_name: (r.author_name as string | null) ?? null,
+    }));
+  try {
+    const novelIds = [
+      ...new Set(rows.map((r) => String(r.novel_id ?? "")).filter(Boolean)),
+    ];
+    const authorIds = [
+      ...new Set(rows.map((r) => String(r.author_id ?? "")).filter(Boolean)),
+    ];
+    const titles = new Map<string, string>();
+    const names = new Map<string, string>();
+    if (novelIds.length) {
+      const r = await proxyToSite(
+        site,
+        "novels",
+        `select=id,title&id=in.(${novelIds.join(",")})`,
+        "GET",
+        null,
+      );
+      if (Array.isArray(r.data)) {
+        for (const n of r.data as Record<string, unknown>[]) {
+          titles.set(String(n.id), String(n.title ?? ""));
+        }
+      }
+    }
+    if (authorIds.length) {
+      const r = await proxyToSite(
+        site,
+        "authors",
+        `select=id,username,display_name,email&id=in.(${
+          authorIds.join(",")
+        })`,
+        "GET",
+        null,
+      );
+      if (Array.isArray(r.data)) {
+        for (const a of r.data as Record<string, unknown>[]) {
+          names.set(
+            String(a.id),
+            String(a.display_name ?? a.username ?? a.email ?? ""),
+          );
+        }
+      }
+    }
+    return rows.map((r) => ({
+      ...r,
+      novel_title: titles.get(String(r.novel_id ?? "")) ?? null,
+      author_name: names.get(String(r.author_id ?? "")) ?? null,
+    }));
+  } catch (e) {
+    console.error(
+      "[cms-api] enrich kontrak gagal, kembalikan baris dengan nama null:",
+      e,
+    );
+    return withNulls(rows);
   }
 }
 
@@ -1160,15 +1290,553 @@ async function handle(req: Request): Promise<Response> {
         "GET",
         null,
       );
+      if (status >= 400 || !Array.isArray(data)) {
+        return json(req, status, { ok: status < 400, data });
+      }
+      const rows = data as Record<string, unknown>[];
+      // authors: tempel novel_count + total_reads per penulis.
+      // Cocokkan author_id dulu; fallback cocokkan author_name novel
+      // dengan display_name ATAU username penulis. Agregasi yang gagal
+      // tidak menggagalkan respons — kembalikan baris mentah.
+      if (table === "authors") {
+        try {
+          const novelsRes = await proxyToSite(
+            slug,
+            "novels",
+            "select=author_id,author_name,read_count&limit=1000",
+            "GET",
+            null,
+          );
+          if (Array.isArray(novelsRes.data)) {
+            const novels = novelsRes.data as Record<string, unknown>[];
+            const enriched = rows.map((a) => {
+              const mine = novels.filter((n) =>
+                (n.author_id != null && String(n.author_id) === String(a.id)) ||
+                (n.author_name != null &&
+                  (String(n.author_name) === String(a.display_name ?? "") ||
+                    String(n.author_name) === String(a.username ?? "")))
+              );
+              return {
+                ...a,
+                novel_count: mine.length,
+                total_reads: mine.reduce(
+                  (sum, n) => sum + (Number(n.read_count) || 0),
+                  0,
+                ),
+              };
+            });
+            return json(req, status, { ok: true, data: enriched });
+          }
+        } catch (e) {
+          console.error(
+            "[cms-api] agregasi novel penulis gagal, kembalikan baris mentah:",
+            e,
+          );
+        }
+        return json(req, status, { ok: true, data: rows });
+      }
+      // contract_applications: perkaya seperti /contracts/pending.
+      if (table === "contract_applications") {
+        const enriched = await enrichContracts(slug, rows);
+        return json(req, status, { ok: true, data: enriched });
+      }
+      // chat_messages: normalisasi ke nama kolom yang dipakai frontend
+      // lama (username/user/message/text), kolom asli dipertahankan.
+      // Skema Nara: author_username + body.
+      if (table === "chat_messages") {
+        const normalized = rows.map((r) => ({
+          ...r,
+          username: r.author_username ?? null,
+          user: r.author_username ?? null,
+          message: r.body ?? null,
+          text: r.body ?? null,
+        }));
+        return json(req, status, { ok: true, data: normalized });
+      }
       // coin_transactions: skema berbeda per situs — jangan crash bila
-      // kolom hilang; kembalikan baris apa adanya + warnings[].
-      if (
-        table === "coin_transactions" && status < 400 && Array.isArray(data)
-      ) {
-        const { rows, warnings } = normalizeCoinRows(data);
-        return json(req, status, { ok: true, data: rows, warnings });
+      // kolom hilang; petakan ke kolom tampilan + perkaya nama penulis.
+      if (table === "coin_transactions") {
+        const { rows: coinRows, warnings } = await normalizeCoinRows(
+          slug,
+          data,
+        );
+        return json(req, status, { ok: true, data: coinRows, warnings });
       }
       return json(req, status, { ok: status < 400, data });
+    }
+
+    // ----- DELETE /sites/:slug/novels/:id — hapus novel -----
+    // chapters/reviews/comments/bookmarks/likes/kontrak/progres/unlock/
+    // royalti ikut terhapus via ON DELETE CASCADE di Nara Novel; drafts
+    // selamat (SET NULL); reports tidak punya FK jadi dibersihkan manual
+    // di sini (laporan novel + laporan komentar-komentarnya) SEBELUM
+    // novel dihapus, supaya tidak jadi yatim.
+    if (
+      method === "DELETE" && parts.length === 4 && parts[0] === "sites" &&
+      parts[2] === "novels"
+    ) {
+      const slug = parts[1];
+      const id = parts[3];
+      // (a) Novel harus ada.
+      const found = await proxyToSite(
+        slug,
+        "novels",
+        `select=id,title&id=eq.${encodeURIComponent(id)}`,
+        "GET",
+        null,
+      );
+      if (found.status >= 400) {
+        return found.status === 404
+          ? err(req, 404, "Novel tidak ditemukan.")
+          : json(req, found.status, {
+            ok: false,
+            error: "Gagal memeriksa novel.",
+            data: found.data,
+          });
+      }
+      const novelRow = (Array.isArray(found.data) ? found.data[0] : undefined) as
+        | Record<string, unknown>
+        | undefined;
+      if (!novelRow) return err(req, 404, "Novel tidak ditemukan.");
+      const title = String(novelRow.title ?? "");
+      // (b) Kumpulkan id komentar novel ini, lalu hitung + hapus laporan
+      // terkait (laporan komentar + laporan novel). Hitung dulu via GET
+      // supaya angka audit akurat (DELETE tanpa body tidak mengembalikan
+      // jumlah baris).
+      let commentIds: string[] = [];
+      const commentsRes = await proxyToSite(
+        slug,
+        "comments",
+        `select=id&novel_id=eq.${encodeURIComponent(id)}&limit=1000`,
+        "GET",
+        null,
+      );
+      if (commentsRes.status === 404) {
+        commentIds = [];
+      } else if (
+        commentsRes.status >= 400 || !Array.isArray(commentsRes.data)
+      ) {
+        return json(req, 502, {
+          ok: false,
+          error: "Gagal membaca komentar novel.",
+          data: commentsRes.data,
+        });
+      } else {
+        commentIds = (commentsRes.data as Record<string, unknown>[]).map(
+          (c) => String(c.id),
+        ).filter(Boolean);
+      }
+      let reportsDeleted = 0;
+      const reportQueries: string[] = [
+        `target_type=eq.novel&target_id=eq.${encodeURIComponent(id)}`,
+      ];
+      if (commentIds.length) {
+        reportQueries.push(
+          `target_type=eq.comment&target_id=in.(${commentIds.join(",")})`,
+        );
+      }
+      for (const q of reportQueries) {
+        const list = await proxyToSite(
+          slug,
+          "reports",
+          `select=id&${q}`,
+          "GET",
+          null,
+        );
+        if (list.status === 404) continue; // tabel reports tak ada: lewati
+        if (list.status >= 400 || !Array.isArray(list.data)) {
+          return json(req, 502, {
+            ok: false,
+            error: "Gagal membaca laporan terkait novel.",
+            data: list.data,
+          });
+        }
+        const n = list.data.length;
+        if (n === 0) continue;
+        const del = await proxyToSite(slug, "reports", q, "DELETE", null);
+        if (del.status >= 400) {
+          return json(req, del.status, {
+            ok: false,
+            error: "Gagal menghapus laporan terkait novel.",
+            data: del.data,
+          });
+        }
+        reportsDeleted += n;
+      }
+      // (c) Hapus novel (CASCADE menangani anak-anaknya).
+      const del = await proxyToSite(
+        slug,
+        "novels",
+        `id=eq.${encodeURIComponent(id)}`,
+        "DELETE",
+        null,
+      );
+      if (del.status >= 400) {
+        return json(req, del.status, {
+          ok: false,
+          error: "Gagal menghapus novel.",
+          data: del.data,
+        });
+      }
+      // (d) Audit + respons.
+      await writeAudit({
+        admin_email: admin.email,
+        action: "novel.delete",
+        site_slug: slug,
+        target_type: "novel",
+        target_id: id,
+        detail: {
+          title,
+          comments_deleted: commentIds.length,
+          reports_deleted: reportsDeleted,
+        },
+      });
+      return json(req, 200, { ok: true, deleted: id, title });
+    }
+
+    // ----- PATCH /sites/:slug/novels/:id — edit novel -----
+    // Field yang diizinkan: title (string tak kosong), synopsis, genre,
+    // status (pending/approved/rejected/draft), novel_status
+    // (Berlanjut/Tamat), is_premium (bool), is_mature (bool).
+    // Field lain diabaikan. Body kosong/tanpa field valid -> 400.
+    if (
+      method === "PATCH" && parts.length === 4 && parts[0] === "sites" &&
+      parts[2] === "novels"
+    ) {
+      const slug = parts[1];
+      const id = parts[3];
+      const body = await readJsonBody(req);
+      const patch: Record<string, unknown> = {};
+      if (body.title !== undefined) {
+        const title = String(body.title ?? "").trim();
+        if (!title) return err(req, 400, "Judul tidak boleh kosong.");
+        patch.title = title;
+      }
+      if (body.synopsis !== undefined) {
+        patch.synopsis = String(body.synopsis ?? "").trim();
+      }
+      if (body.genre !== undefined) {
+        patch.genre = String(body.genre ?? "").trim();
+      }
+      if (body.status !== undefined) {
+        const st = String(body.status ?? "").trim();
+        if (!["pending", "approved", "rejected", "draft"].includes(st)) {
+          return err(
+            req,
+            400,
+            "status harus pending, approved, rejected, atau draft.",
+          );
+        }
+        patch.status = st;
+      }
+      if (body.novel_status !== undefined) {
+        const ns = String(body.novel_status ?? "").trim();
+        if (ns !== "Berlanjut" && ns !== "Tamat") {
+          return err(req, 400, "novel_status harus Berlanjut atau Tamat.");
+        }
+        patch.novel_status = ns;
+      }
+      for (const f of ["is_premium", "is_mature"]) {
+        if (body[f] !== undefined) {
+          if (typeof body[f] !== "boolean") {
+            return err(req, 400, `${f} harus boolean.`);
+          }
+          patch[f] = body[f];
+        }
+      }
+      if (Object.keys(patch).length === 0) {
+        return err(req, 400, "Tidak ada field yang diubah.");
+      }
+      patch.updated_at = new Date().toISOString();
+      const { status, data } = await proxyToSite(
+        slug,
+        "novels",
+        `id=eq.${encodeURIComponent(id)}`,
+        "PATCH",
+        patch,
+      );
+      if (status >= 400) {
+        return json(req, status, {
+          ok: false,
+          error: "Gagal mengubah novel.",
+          data,
+        });
+      }
+      // PATCH mengembalikan representasi (array); [] = novel tidak ada.
+      // Bila body kosong, ambil ulang via GET untuk memastikan.
+      let novel = (Array.isArray(data) ? data[0] : data) as
+        | Record<string, unknown>
+        | undefined;
+      if (!novel) {
+        const again = await proxyToSite(
+          slug,
+          "novels",
+          `select=*&id=eq.${encodeURIComponent(id)}`,
+          "GET",
+          null,
+        );
+        novel = (Array.isArray(again.data) ? again.data[0] : undefined) as
+          | Record<string, unknown>
+          | undefined;
+        if (!novel) return err(req, 404, "Novel tidak ditemukan.");
+      }
+      await writeAudit({
+        admin_email: admin.email,
+        action: "novel.update",
+        site_slug: slug,
+        target_type: "novel",
+        target_id: id,
+        detail: { fields: Object.keys(patch) },
+      });
+      return json(req, 200, { ok: true, novel });
+    }
+
+    // ----- DELETE /sites/:slug/authors/:id — hapus penulis -----
+    // Novel mereka SELAMAT (author_id ON DELETE SET NULL); dompet +
+    // riwayat koin + kontrak + chat ikut CASCADE — itu semantik yang
+    // sudah dipakai Nara Novel sendiri di admin_delete_author.
+    // TIDAK ada blokir penulis di sini: tabel authors tidak punya kolom
+    // status/banned.
+    if (
+      method === "DELETE" && parts.length === 4 && parts[0] === "sites" &&
+      parts[2] === "authors"
+    ) {
+      const slug = parts[1];
+      const id = parts[3];
+      // (a) Penulis harus ada.
+      const found = await proxyToSite(
+        slug,
+        "authors",
+        `select=id,username,display_name&id=eq.${encodeURIComponent(id)}`,
+        "GET",
+        null,
+      );
+      if (found.status >= 400) {
+        return found.status === 404
+          ? err(req, 404, "Penulis tidak ditemukan.")
+          : json(req, found.status, {
+            ok: false,
+            error: "Gagal memeriksa penulis.",
+            data: found.data,
+          });
+      }
+      const authorRow = (Array.isArray(found.data) ? found.data[0] : undefined) as
+        | Record<string, unknown>
+        | undefined;
+      if (!authorRow) return err(req, 404, "Penulis tidak ditemukan.");
+      const username = String(authorRow.username ?? "");
+      const displayName = String(authorRow.display_name ?? "");
+      // (b) Hitung novel miliknya (akan selamat, author jadi null).
+      let novelsKept = await siteTableCount(
+        slug,
+        "novels",
+        `author_id=eq.${encodeURIComponent(id)}`,
+      );
+      if (novelsKept === null) {
+        const list = await proxyToSite(
+          slug,
+          "novels",
+          `select=id&author_id=eq.${encodeURIComponent(id)}&limit=1000`,
+          "GET",
+          null,
+        );
+        novelsKept = Array.isArray(list.data) ? list.data.length : 0;
+      }
+      // (c) Hapus penulis.
+      const del = await proxyToSite(
+        slug,
+        "authors",
+        `id=eq.${encodeURIComponent(id)}`,
+        "DELETE",
+        null,
+      );
+      if (del.status >= 400) {
+        return json(req, del.status, {
+          ok: false,
+          error: "Gagal menghapus penulis.",
+          data: del.data,
+        });
+      }
+      // (d) Audit + respons.
+      await writeAudit({
+        admin_email: admin.email,
+        action: "author.delete",
+        site_slug: slug,
+        target_type: "author",
+        target_id: id,
+        detail: {
+          username,
+          display_name: displayName,
+          novels_kept: novelsKept,
+        },
+      });
+      return json(req, 200, {
+        ok: true,
+        deleted: id,
+        novels_kept: novelsKept,
+      });
+    }
+
+    // ----- POST /sites/:slug/coins/grant — beri koin/diamond gratis -----
+    // Untuk pemberian gratis (mis. akun uji coba), TANPA top-up/gateway.
+    // Body: { author_id (uuid wajib), amount (int > 0),
+    // reason? (default "Pemberian koin oleh admin"),
+    // currency? 'koin'|'diamond' (default 'koin') }.
+    // Bila salah satu langkah gagal, jawab error jujur — jangan klaim
+    // sukses sebagian (audit hanya ditulis bila SEMUA langkah sukses).
+    if (
+      method === "POST" && parts.length === 4 && parts[0] === "sites" &&
+      parts[2] === "coins" && parts[3] === "grant"
+    ) {
+      const slug = parts[1];
+      const body = await readJsonBody(req);
+      const authorId = String(body.author_id ?? "").trim();
+      if (
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+          .test(authorId)
+      ) {
+        return err(req, 400, "author_id wajib diisi (uuid).");
+      }
+      const amount = Number(body.amount);
+      if (!Number.isInteger(amount) || amount <= 0) {
+        return err(req, 400, "amount harus bilangan bulat lebih dari 0.");
+      }
+      const reason = String(body.reason ?? "").trim() ||
+        "Pemberian koin oleh admin";
+      const currency = String(body.currency ?? "koin").trim().toLowerCase();
+      if (currency !== "koin" && currency !== "diamond") {
+        return err(req, 400, "currency harus 'koin' atau 'diamond'.");
+      }
+      // (a) Penulis harus ada.
+      const found = await proxyToSite(
+        slug,
+        "authors",
+        `select=id&id=eq.${encodeURIComponent(authorId)}`,
+        "GET",
+        null,
+      );
+      if (found.status >= 400) {
+        return found.status === 404
+          ? err(req, 404, "Penulis tidak ditemukan.")
+          : json(req, found.status, {
+            ok: false,
+            error: "Gagal memeriksa penulis.",
+            data: found.data,
+          });
+      }
+      if (!Array.isArray(found.data) || found.data.length === 0) {
+        return err(req, 404, "Penulis tidak ditemukan.");
+      }
+      // (b) Baca dompet; buat bila belum ada, tambah bila sudah ada.
+      const walletRes = await proxyToSite(
+        slug,
+        "coin_wallets",
+        `select=author_id,balance,diamond_balance&author_id=eq.${
+          encodeURIComponent(authorId)
+        }`,
+        "GET",
+        null,
+      );
+      if (walletRes.status >= 400) {
+        return json(req, walletRes.status, {
+          ok: false,
+          error: "Gagal membaca dompet koin.",
+          data: walletRes.data,
+        });
+      }
+      const walletRow = (Array.isArray(walletRes.data)
+        ? walletRes.data[0]
+        : undefined) as Record<string, unknown> | undefined;
+      const oldBalance = Number(walletRow?.balance ?? 0) || 0;
+      const oldDiamond = Number(walletRow?.diamond_balance ?? 0) || 0;
+      const newBalance = currency === "koin"
+        ? oldBalance + amount
+        : oldBalance;
+      const newDiamond = currency === "diamond"
+        ? oldDiamond + amount
+        : oldDiamond;
+      if (newBalance < 0 || newDiamond < 0) {
+        return err(req, 400, "Saldo hasil pemberian tidak boleh negatif.");
+      }
+      if (!walletRow) {
+        const ins = await proxyToSite(slug, "coin_wallets", "", "POST", {
+          author_id: authorId,
+          balance: newBalance,
+          diamond_balance: newDiamond,
+        });
+        if (ins.status >= 400) {
+          return json(req, ins.status, {
+            ok: false,
+            error: "Gagal membuat dompet koin.",
+            data: ins.data,
+          });
+        }
+      } else {
+        const upd = await proxyToSite(
+          slug,
+          "coin_wallets",
+          `author_id=eq.${encodeURIComponent(authorId)}`,
+          "PATCH",
+          { balance: newBalance, diamond_balance: newDiamond },
+        );
+        if (upd.status >= 400) {
+          return json(req, upd.status, {
+            ok: false,
+            error: "Gagal menambah saldo dompet.",
+            data: upd.data,
+          });
+        }
+      }
+      // (c) Catat transaksi. Bila ini gagal, dompet SUDAH berubah —
+      // sampaikan itu jujur di error, jangan klaim sukses.
+      const tx = await proxyToSite(slug, "coin_transactions", "", "POST", {
+        author_id: authorId,
+        amount,
+        source: "admin_grant",
+        ref_id: reason,
+        currency,
+      });
+      if (tx.status >= 400) {
+        return json(req, tx.status, {
+          ok: false,
+          error: "Saldo dompet sudah ditambah, tetapi pencatatan transaksi gagal. Periksa dompet dan riwayat koin sebelum mengulang.",
+          data: tx.data,
+        });
+      }
+      // Baca ulang saldo akhir dari dompet (otoritatif).
+      let finalBalance = newBalance;
+      let finalDiamond = newDiamond;
+      const again = await proxyToSite(
+        slug,
+        "coin_wallets",
+        `select=balance,diamond_balance&author_id=eq.${
+          encodeURIComponent(authorId)
+        }`,
+        "GET",
+        null,
+      );
+      if (Array.isArray(again.data) && again.data[0]) {
+        const w = again.data[0] as Record<string, unknown>;
+        finalBalance = Number(w.balance ?? newBalance) || newBalance;
+        finalDiamond = Number(w.diamond_balance ?? newDiamond) || newDiamond;
+      }
+      // (d) Audit + respons (hanya setelah semua langkah sukses).
+      await writeAudit({
+        admin_email: admin.email,
+        action: "coins.grant",
+        site_slug: slug,
+        target_type: "coin_wallet",
+        target_id: authorId,
+        detail: { author_id: authorId, amount, currency, reason },
+      });
+      return json(req, 200, {
+        ok: true,
+        author_id: authorId,
+        amount,
+        currency,
+        balance: finalBalance,
+        diamond_balance: finalDiamond,
+      });
     }
 
     // ----- GET /contracts/pending -----
@@ -1193,65 +1861,11 @@ async function handle(req: Request): Promise<Response> {
           data,
         });
       }
-      // Coba perkaya dengan judul novel + nama author; kalau gagal,
-      // kembalikan baris mentah (jangan gagalkan seluruh respons).
+      // Perkaya dengan judul novel + nama author; kalau gagal,
+      // helper mengisi novel_title/author_name dengan null (bukan UUID)
+      // dan respons tetap kembali (jangan gagalkan seluruh respons).
       const rows = Array.isArray(data) ? data as Record<string, unknown>[] : [];
-      let enriched = rows;
-      try {
-        const novelIds = [
-          ...new Set(rows.map((r) => String(r.novel_id ?? "")).filter(Boolean)),
-        ];
-        const authorIds = [
-          ...new Set(
-            rows.map((r) => String(r.author_id ?? "")).filter(Boolean),
-          ),
-        ];
-        const titles = new Map<string, string>();
-        const names = new Map<string, string>();
-        if (novelIds.length) {
-          const r = await proxyToSite(
-            site,
-            "novels",
-            `select=id,title&id=in.(${novelIds.join(",")})`,
-            "GET",
-            null,
-          );
-          if (Array.isArray(r.data)) {
-            for (const n of r.data as Record<string, unknown>[]) {
-              titles.set(String(n.id), String(n.title ?? ""));
-            }
-          }
-        }
-        if (authorIds.length) {
-          const r = await proxyToSite(
-            site,
-            "authors",
-            `select=id,username,display_name,email&id=in.(${
-              authorIds.join(",")
-            })`,
-            "GET",
-            null,
-          );
-          if (Array.isArray(r.data)) {
-            for (const a of r.data as Record<string, unknown>[]) {
-              names.set(
-                String(a.id),
-                String(a.display_name ?? a.username ?? a.email ?? ""),
-              );
-            }
-          }
-        }
-        enriched = rows.map((r) => ({
-          ...r,
-          novel_title: titles.get(String(r.novel_id ?? "")) ?? null,
-          author_name: names.get(String(r.author_id ?? "")) ?? null,
-        }));
-      } catch (e) {
-        console.error(
-          "[cms-api] enrich kontrak gagal, kembalikan baris mentah:",
-          e,
-        );
-      }
+      const enriched = await enrichContracts(site, rows);
       return json(req, 200, { ok: true, site, contracts: enriched });
     }
 
@@ -1307,13 +1921,16 @@ async function handle(req: Request): Promise<Response> {
       const site = String(
         body.site ?? url.searchParams.get("site") ?? "nara_novel",
       ).trim().toLowerCase();
-      // Soft-delete bila kolom ada; fallback: hapus baris.
+      // Soft-delete: kolom yang benar di Nara Novel adalah `deleted`
+      // (boolean). TIDAK ada kolom deleted_at, dan deleted_by tidak
+      // dikirim (admin CMS hanya punya email, bukan uuid author).
+      // Fallback: hapus baris bila PATCH gagal.
       const { status, data } = await proxyToSite(
         site,
         "chat_messages",
         `id=eq.${encodeURIComponent(id)}`,
         "PATCH",
-        { deleted_at: new Date().toISOString(), deleted_by: admin.email },
+        { deleted: true },
       );
       if (status >= 400) {
         const del = await proxyToSite(
@@ -1342,7 +1959,11 @@ async function handle(req: Request): Promise<Response> {
       return json(req, 200, { ok: true, deleted: id, data });
     }
 
-    // ----- POST /chat/:id/mute — body: { hours: 1..720, site? } -----
+    // ----- POST /chat/:id/mute — :id adalah AUTHOR_ID (bukan id pesan).
+    // Body: { hours: 1..720, reason?, site? }.
+    // Skema Nara Novel chat_mutes: id, author_id, muted_until, reason,
+    // created_by (uuid nullable). created_by diisi null — admin CMS
+    // hanya punya email, bukan uuid author.
     if (
       method === "POST" && parts.length === 3 && parts[0] === "chat" &&
       parts[2] === "mute"
@@ -1352,35 +1973,40 @@ async function handle(req: Request): Promise<Response> {
       const site = String(
         body.site ?? url.searchParams.get("site") ?? "nara_novel",
       ).trim().toLowerCase();
+      if (
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+          .test(id)
+      ) {
+        return err(req, 400, "id mute harus author_id (uuid).");
+      }
       const hours = Number(body.hours ?? 24);
       if (!Number.isFinite(hours) || hours < 1 || hours > 720) {
         return err(req, 400, "hours harus 1–720.");
       }
       const until = new Date(Date.now() + hours * 3600_000).toISOString();
-      // Coba tabel mute khusus dulu (chat_mutes); kalau tabel tak ada,
-      // PostgREST mengembalikan 404/PGRST205 -> jawab 501 jujur.
+      // Insert ke chat_mutes dengan kolom skema Nara yang benar.
+      // Tidak ada fallback PATCH ke chat_messages: tabel itu tidak
+      // punya kolom user_id/muted_until, jadi fallback lama hanya
+      // menunda error yang sama.
       const attempt = await proxyToSite(site, "chat_mutes", "", "POST", {
-        user_id: id,
+        author_id: id,
         muted_until: until,
-        muted_by: admin.email,
         reason: String(body.reason ?? "Muted dari CMS"),
+        created_by: null,
       });
       if (attempt.status >= 400) {
-        // Fallback: tandai di chat_messages bila kolom muted_until ada.
-        const fb = await proxyToSite(
-          site,
-          "chat_messages",
-          `user_id=eq.${encodeURIComponent(id)}`,
-          "PATCH",
-          { muted_until: until },
-        );
-        if (fb.status >= 400) {
+        if (attempt.status === 404) {
           return err(
             req,
             501,
             "Fitur mute belum tersedia di situs ini (tabel chat_mutes tidak ada).",
           );
         }
+        return json(req, attempt.status, {
+          ok: false,
+          error: "Gagal membisukan pengguna.",
+          data: attempt.data,
+        });
       }
       await writeAudit({
         admin_email: admin.email,
