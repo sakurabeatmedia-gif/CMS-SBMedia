@@ -47,6 +47,17 @@ function escHtml(s) {
 function fmtNum(n) { return Number(n).toLocaleString('id-ID'); }
 function fmtRp(n) { return 'Rp ' + fmtNum(n); }
 
+/* UUID mentah tidak boleh tampil sebagai nama di UI. Bila sebuah nilai
+   ternyata UUID, tampilkan '@' + 8 karakter pertama + '…' saja. */
+function isUuid(s) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(s || ''));
+}
+function displayUserName(v) {
+  const s = String(v == null ? '' : v);
+  if (!s) return '-';
+  return isUuid(s) ? '@' + s.slice(0, 8) + '…' : s;
+}
+
 let toastTimer = null;
 function toast(msg, isError) {
   const el = $('#toast');
@@ -110,6 +121,10 @@ function clearSession() { localStorage.removeItem(SESSION_KEY); }
      GET  /contracts/pending?site=  -> kontrak menunggu tinjauan
      POST /contracts/:id/approve|reject
      POST /chat/:id/delete|mute
+     PATCH/DELETE /sites/:slug/novels/:id  -> edit/hapus novel
+     DELETE /sites/:slug/authors/:id       -> hapus penulis
+     POST /sites/:slug/coins/grant         -> beri koin/diamond gratis
+     GET  /sites/:slug/table/author_royalties -> royalti penulis
      GET  /reports?site=    -> laporan situs
      POST /reports/:id/resolve|reject
      GET/POST/PATCH/DELETE /sites/:slug/banners|events
@@ -178,6 +193,7 @@ async function api(path, options) {
       return (dataOf(r, 'reports') || []).map(normReport);
     }
     if (path === '/transactions') return (await table('coin_transactions', 'select=*&order=created_at.desc&limit=100')).map(normTx);
+    if (path === '/royalties') return table('author_royalties', 'select=*&order=created_at.desc&limit=100');
     if (path === '/activity') {
       const r = await call('/sites/' + slug + '/activity');
       const rows = dataOf(r, 'activity');
@@ -227,8 +243,14 @@ async function api(path, options) {
       const row = dataOf(created, kind === 'Banner' ? 'banner' : 'event') || created;
       return normBannerEvent(row, kind);
     }
+    if (path === '/coins/grant') {
+      return call('/sites/' + slug + '/coins/grant', { method: 'POST', body: opts.body || {} });
+    }
   }
   if (method === 'PATCH') {
+    if (path.startsWith('/novels/')) {
+      return call('/sites/' + slug + path, { method: 'PATCH', body: opts.body || {} });
+    }
     if (path.startsWith('/banners/') || path.startsWith('/events/')) {
       const kind = path.startsWith('/banners/') ? 'Banner' : 'Event';
       const updated = await call('/sites/' + slug + path, { method: 'PATCH', body: bannerPayload(opts.body || {}) });
@@ -237,6 +259,9 @@ async function api(path, options) {
     }
   }
   if (method === 'DELETE') {
+    if (path.startsWith('/novels/') || path.startsWith('/authors/')) {
+      return call('/sites/' + slug + path, { method: 'DELETE' });
+    }
     if (path.startsWith('/banners/') || path.startsWith('/events/')) {
       return call('/sites/' + slug + path, { method: 'DELETE' });
     }
@@ -260,7 +285,7 @@ function normNovel(n) {
     author: n.author_name || n.author || n.author_id || '',
     status: n.status || 'Berlanjut',
     chapters: n.chapter_count != null ? n.chapter_count : (n.chapters || 0),
-    reads: n.reads != null ? n.reads : (n.views || 0),
+    reads: n.reads != null ? n.reads : (n.read_count != null ? n.read_count : (n.views || 0)),
     premium: !!(n.is_premium != null ? n.is_premium : n.premium),
     genre: n.genre || '',
     rating: n.rating || 0,
@@ -284,8 +309,10 @@ function normAuthor(a) {
 function normContract(c) {
   if (!c) return c;
   return Object.assign({}, c, {
-    novel: c.novel_title || c.novel || c.novel_id || '',
-    author: c.author_name || c.author || c.author_id || '',
+    /* JANGAN fallback ke novel_id/author_id: UUID mentah bukan nama.
+       Bila Edge belum memperkaya, tampilkan '-' (pengaman). */
+    novel: c.novel_title || (c.novel && !isUuid(c.novel) ? c.novel : '') || '-',
+    author: c.author_name || (c.author && !isUuid(c.author) ? c.author : '') || '-',
     reads: c.reads || 0,
     retention: c.retention || '-',
     status: normContractStatus(c.status),
@@ -309,8 +336,10 @@ function normReport(r) {
 function normChat(m) {
   if (!m) return m;
   return Object.assign({}, m, {
-    user: m.username || m.user || m.user_id || '',
-    text: m.message || m.text || m.content || '',
+    /* Kolom nyata chat_messages: author_username + body (Edge juga
+       sudah menormalisasi; ini pengaman bila normalisasi belum ada). */
+    user: m.author_username || m.author_name || m.username || m.user || m.user_id || '',
+    text: m.body || m.message || m.text || m.content || '',
     time: m.time || m.created_at || '',
     muted: !!(m.muted || m.muted_until),
     muteUntil: m.muteUntil || m.muted_until || '',
@@ -378,16 +407,19 @@ function bannerPayload(b) {
 }
 
 /* Transaksi koin: kolom situs bisa beda-beda — petakan seperlunya dan
-   tampilkan apa adanya; jangan crash bila kolom tidak ada. */
+   tampilkan apa adanya; jangan crash bila kolom tidak ada.
+   Pengaman bila Edge belum memetakan: author_id -> user,
+   source -> type/kind, ref_id -> detail. */
 function normTx(t) {
   if (!t) return t;
   return Object.assign({}, t, {
     date: t.date || t.created_at || t.time || '',
-    user: t.user || t.username || t.user_id || '',
-    type: t.type || t.kind || t.category || '',
-    detail: t.detail || t.description || t.note || '',
+    user: t.user || t.username || t.author_name || t.author_id || t.user_id || '',
+    type: t.type || t.kind || t.source || t.category || '',
+    detail: t.detail || t.description || t.note || (t.ref_id ? 'Ref: ' + t.ref_id : '') || '',
     amount: t.amount != null ? String(t.amount) : '',
-    kind: t.kind || t.type || '',
+    kind: t.kind || t.type || t.source || '',
+    currency: t.currency || '',
   });
 }
 
@@ -801,6 +833,8 @@ async function renderNovelDetail(id) {
 
   app.innerHTML = pageHead(novel.title, 'oleh ' + novel.author) +
     '<p><a href="#/novel">← Kembali ke daftar novel</a></p>' +
+    '<p><button class="btn" id="btnEditNovel" type="button">Edit</button> ' +
+    '<button class="btn btn-danger" id="btnDeleteNovel" type="button">Hapus Novel</button></p>' +
     '<div class="card"><dl class="kv">' +
     '<dt>Penulis</dt><dd>' + escHtml(novel.author) + '</dd>' +
     '<dt>Genre</dt><dd>' + escHtml(novel.genre) + '</dd>' +
@@ -817,28 +851,161 @@ async function renderNovelDetail(id) {
       '<tr><td>Bab ' + c.n + '</td>' +
       '<td class="num">' + (c.price === 0 ? 'Gratis' : c.price + ' koin') + '</td></tr>').join('') +
     '</tbody></table></div></div>';
+
+  $('#btnEditNovel').addEventListener('click', () => showNovelEditForm(novel));
+  $('#btnDeleteNovel').addEventListener('click', () => showNovelDeleteConfirm(novel));
+}
+
+/* Form edit novel: PATCH /novels/:id. Status moderasi memakai
+   nilai kolom status ('pending','approved','rejected','draft');
+   bila data lama memakai status 'Berlanjut'/'Tamat', default ke
+   'approved' supaya tidak berubah diam-diam. */
+function showNovelEditForm(novel) {
+  const statusOptions = ['pending', 'approved', 'rejected', 'draft'];
+  const curStatus = statusOptions.includes(novel.status) ? novel.status : 'approved';
+  const curNovelStatus = novel.novel_status || (novel.status === 'Tamat' ? 'Tamat' : 'Berlanjut');
+  const statusSelect = statusOptions.map((s) =>
+    '<option value="' + s + '"' + (s === curStatus ? ' selected' : '') + '>' + s + '</option>').join('');
+  openModal('Edit Novel — ' + novel.title,
+    '<form id="editNovelForm">' +
+    '<div class="form-field"><label>Judul<input name="title" required value="' + escHtml(novel.title) + '"></label></div>' +
+    '<div class="form-field"><label>Sinopsis<textarea name="synopsis" rows="3">' + escHtml(novel.synopsis || '') + '</textarea></label></div>' +
+    '<div class="form-field"><label>Genre<input name="genre" value="' + escHtml(novel.genre || '') + '"></label></div>' +
+    '<div class="form-grid">' +
+    '<div class="form-field"><label>Status<select name="status">' + statusSelect + '</select></label></div>' +
+    '<div class="form-field"><label>Status novel<select name="novel_status">' +
+    '<option' + (curNovelStatus === 'Berlanjut' ? ' selected' : '') + '>Berlanjut</option>' +
+    '<option' + (curNovelStatus === 'Tamat' ? ' selected' : '') + '>Tamat</option></select></label></div>' +
+    '</div>' +
+    '<div class="form-field"><label><input name="is_premium" type="checkbox"' + (novel.premium ? ' checked' : '') + '> Premium</label></div>' +
+    '<div class="form-field"><label><input name="is_mature" type="checkbox"' + (novel.is_mature ? ' checked' : '') + '> Label dewasa</label></div>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelEditNovel">Batal</button>' +
+    '<button type="submit" class="btn">Simpan Perubahan</button></div></form>');
+  $('#cancelEditNovel').addEventListener('click', closeModal);
+  $('#editNovelForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api('/novels/' + novel.id, { method: 'PATCH', body: {
+        title: String(fd.get('title') || '').trim(),
+        synopsis: String(fd.get('synopsis') || ''),
+        genre: String(fd.get('genre') || ''),
+        status: fd.get('status'),
+        novel_status: fd.get('novel_status'),
+        is_premium: fd.get('is_premium') === 'on',
+        is_mature: fd.get('is_mature') === 'on',
+      } });
+      closeModal();
+      toast('Novel diperbarui.');
+      renderNovelDetail(novel.id);
+    } catch (err) {
+      toast('Gagal menyimpan novel: ' + err.message, true);
+    }
+  });
+}
+
+/* Konfirmasi hapus novel — WAJIB untuk aksi destruktif. Menyebut
+   judul + semua yang ikut terhapus sebelum admin mengonfirmasi. */
+function showNovelDeleteConfirm(novel) {
+  openModal('Hapus Novel — ' + novel.title,
+    '<form id="deleteNovelForm">' +
+    '<p>Yakin ingin menghapus novel <strong>' + escHtml(novel.title) + '</strong>?</p>' +
+    '<p>Yang ikut terhapus: semua bab, komentar, ulasan, bookmark, pengajuan kontrak, ' +
+    'dan riwayat unlock/royalti terkait novel ini. Laporan terkait novel ini juga dihapus, ' +
+    'dan draf terkait menjadi tanpa novel. Tindakan ini tidak bisa dibatalkan.</p>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelDeleteNovel">Batal</button>' +
+    '<button type="submit" class="btn btn-danger">Ya, Hapus Novel</button></div></form>');
+  $('#cancelDeleteNovel').addEventListener('click', closeModal);
+  $('#deleteNovelForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/novels/' + novel.id, { method: 'DELETE' });
+      closeModal();
+      toast('Novel "' + novel.title + '" dihapus.');
+      location.hash = '#/novel';
+    } catch (err) {
+      toast('Gagal menghapus novel: ' + err.message, true);
+    }
+  });
+}
+
+/* Pengaman bila Edge gagal memperkaya novel_count/total_reads:
+   hitung dari daftar novel (cocok author_id, fallback author_name
+   vs display_name/username). Dipakai bila angka Edge 0/undefined. */
+function authorNovelStats(author, novels) {
+  const id = author.id;
+  const names = [author.display_name, author.name, author.username].filter(Boolean);
+  const mine = (novels || []).filter((n) =>
+    (id != null && n.author_id != null && String(n.author_id) === String(id)) ||
+    (n.author_id == null && names.some((nm) => nm && (n.author_name === nm || n.author === nm))));
+  return {
+    novels: mine.length,
+    reads: mine.reduce((s, n) => s + (Number(n.read_count != null ? n.read_count : n.reads) || 0), 0),
+  };
 }
 
 /* ---------- Penulis ---------- */
 async function renderAuthors() {
   const app = $('#app');
-  const authors = await api('/authors');
+  const loaded = await Promise.all([api('/authors'), api('/novels').catch(() => [])]);
+  const authors = loaded[0] || [];
+  const novels = loaded[1] || [];
   app.innerHTML = pageHead('Penulis', fmtNum(authors.length) + ' penulis terdaftar') +
     siteGuard() +
     '<div class="card"><div class="table-wrap"><table><thead><tr>' +
-    '<th>Nama</th><th>Username</th><th class="num">Novel</th><th class="num">Total Dibaca</th><th>Label</th><th>VIP</th><th>Bergabung</th>' +
-    '</tr></thead><tbody>' + authors.map((a) =>
-      '<tr><td><strong>' + escHtml(a.name) + '</strong></td><td>@' + escHtml(a.username) + '</td>' +
-      '<td class="num">' + a.novels + '</td><td class="num">' + fmtNum(a.reads) + '</td>' +
+    '<th>Nama</th><th>Username</th><th class="num">Novel</th><th class="num">Total Dibaca</th><th>Label</th><th>VIP</th><th>Bergabung</th><th>Aksi</th>' +
+    '</tr></thead><tbody>' + authors.map((a) => {
+      /* Angka Edge diutamakan bila > 0; bila 0/undefined, pakai
+         hitungan client-side dari daftar novel. */
+      const stats = authorNovelStats(a, novels);
+      const novelCount = a.novels > 0 ? a.novels : stats.novels;
+      const totalReads = a.reads > 0 ? a.reads : stats.reads;
+      return '<tr><td><strong>' + escHtml(a.name) + '</strong></td><td>@' + escHtml(a.username) + '</td>' +
+      '<td class="num">' + novelCount + '</td><td class="num">' + fmtNum(totalReads) + '</td>' +
       '<td>' + statusBadge(a.label) + '</td>' +
       '<td>' + (a.vip_level
         ? '<span class="badge badge-amber">VIP ' + escHtml(a.vip_level) + '</span>' + (a.vip_frame ? '<br><small>' + escHtml(a.vip_frame) + '</small>' : '')
         : '<span class="muted">—</span>') + '</td>' +
-      '<td>' + escHtml(a.joined) + '</td></tr>').join('') +
+      '<td>' + escHtml(a.joined) + '</td>' +
+      '<td><button class="btn btn-small btn-danger" type="button" data-del-author="' + escHtml(a.id) + '" data-author-name="' + escHtml(a.name) + '" data-author-username="' + escHtml(a.username) + '">Hapus</button></td></tr>';
+    }).join('') +
     '</tbody></table></div></div>' +
     notice('Label: <strong>Penulis Nara</strong> = penulis kontrak Nara Novel, ' +
     '<strong>Penulis Lepas</strong> = menulis tanpa kontrak, <strong>Pembaca</strong> = akun pembaca biasa. ' +
     'Kolom VIP hanya menampilkan level/frame VIP penulis bila ada di data situs — sistem VIP dikelola terpisah, bukan dari sini.', 'penulis-label');
+
+  $$('[data-del-author]').forEach((b) => b.addEventListener('click', () => showAuthorDeleteConfirm(b)));
+}
+
+/* Konfirmasi hapus penulis — WAJIB untuk aksi destruktif. Novel
+   mereka TETAP ADA (penulis jadi kosong); yang ikut terhapus hanya
+   data milik penulis itu. TIDAK ada tombol Blokir: authors tidak
+   punya kolom status/banned — blokir butuh keputusan migrasi. */
+function showAuthorDeleteConfirm(btn) {
+  const id = btn.dataset.delAuthor;
+  const name = btn.dataset.authorName || '';
+  const username = btn.dataset.authorUsername || '';
+  const label = name + (username ? ' (@' + username + ')' : '');
+  openModal('Hapus Penulis — ' + (name || username || id),
+    '<form id="deleteAuthorForm">' +
+    '<p>Yakin ingin menghapus penulis <strong>' + escHtml(label) + '</strong>?</p>' +
+    '<p>Novel mereka <strong>tetap ada</strong> (penulisnya jadi kosong). Yang ikut terhapus: ' +
+    'dompet + seluruh riwayat koin, klaim misi, pengajuan kontrak, progres baca, ' +
+    'dan pesan chat penulis ini. Tindakan ini tidak bisa dibatalkan.</p>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelDeleteAuthor">Batal</button>' +
+    '<button type="submit" class="btn btn-danger">Ya, Hapus Penulis</button></div></form>');
+  $('#cancelDeleteAuthor').addEventListener('click', closeModal);
+  $('#deleteAuthorForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/authors/' + id, { method: 'DELETE' });
+      closeModal();
+      toast('Penulis "' + (name || username || id) + '" dihapus.');
+      renderAuthors();
+    } catch (err) {
+      toast('Gagal menghapus penulis: ' + err.message, true);
+    }
+  });
 }
 
 /* ---------- Tinjau Kontrak ---------- */
@@ -896,18 +1063,22 @@ async function renderContracts() {
 /* ---------- Chat Global ---------- */
 async function renderChat() {
   const app = $('#app');
-  const messages = await api('/chat');
+  /* Pesan yang sudah dihapus (deleted === true) jangan ditampilkan. */
+  const messages = (await api('/chat')).filter((m) => m.deleted !== true);
   app.innerHTML = pageHead('Chat Global', 'Moderasi pesan chat global ' + getActiveSite().name) +
     siteGuard() +
-    '<div class="card"><ul class="list">' + (messages.length ? messages.map((m) =>
-      '<li><div class="list-body"><div class="list-title">@' + escHtml(m.user) +
+    '<div class="card"><ul class="list">' + (messages.length ? messages.map((m) => {
+      /* Bisukan menarget PENGGUNA (author_id), bukan id pesan. */
+      const muteId = m.author_id || m.user_id || '';
+      return '<li><div class="list-body"><div class="list-title">@' + escHtml(m.user) +
       (m.muted ? ' <span class="badge badge-red">Dibisukan' + (m.muteUntil ? ' · ' + escHtml(m.muteUntil) : '') + '</span>' : '') + '</div>' +
       '<div>' + escHtml(m.text) + '</div>' +
       '<div class="list-meta">' + escHtml(m.time) + '</div></div>' +
       '<div class="list-actions">' +
-      '<button class="btn btn-small btn-ghost" type="button" data-mute="' + m.id + '" data-user="' + escHtml(m.user) + '"' + (m.muted ? ' disabled' : '') + '>Bisukan</button>' +
+      '<button class="btn btn-small btn-ghost" type="button" data-mute="' + escHtml(muteId) + '" data-user="' + escHtml(m.user) + '"' + ((m.muted || !muteId) ? ' disabled' : '') + '>Bisukan</button>' +
       '<button class="btn btn-small btn-danger" type="button" data-del-msg="' + m.id + '">Hapus</button>' +
-      '</div></li>').join('') : '<p class="empty">Belum ada pesan.</p>') + '</ul></div>';
+      '</div></li>';
+    }).join('') : '<p class="empty">Belum ada pesan.</p>') + '</ul></div>';
 
   $$('[data-del-msg]').forEach((b) => b.addEventListener('click', async () => {
     try {
@@ -983,14 +1154,19 @@ async function renderReports() {
   refreshBadges();
 }
 
-/* ---------- Koin / Diamond / Royalti ----------
-   Semua angka dihitung dari transaksi nyata (GET /transactions).
-   Tidak ada angka tetap — bila tidak ada data, tampilkan 0 / kosong. */
+/* Jumlahkan amount secara numerik. Amount nyata adalah angka polos
+   (mis. 1500) — JANGAN mensyaratkan string "Rp". String "Rp 1.500"
+   atau "5 koin" juga tetap terurai ke angkanya. */
 function parseRpAmount(s) {
-  if (!/Rp/i.test(String(s || ''))) return 0;
-  const n = parseInt(String(s).replace(/[^\d]/g, ''), 10);
+  if (s == null || s === '') return 0;
+  if (typeof s === 'number') return isNaN(s) ? 0 : s;
+  const n = Number(String(s).replace(/[^0-9-]/g, ''));
   return isNaN(n) ? 0 : n;
 }
+
+/* Hasil pemberian koin terakhir — ditampilkan lagi di bawah form
+   setelah renderCoins() di-render ulang pasca-grant. */
+let lastGrantResult = null;
 
 async function renderCoins() {
   const app = $('#app');
@@ -999,9 +1175,70 @@ async function renderCoins() {
   lastApiWarnings = [];
   const txs = await api('/transactions');
   const coinWarnings = lastApiWarnings.slice();
-  const royalties = txs.filter((t) => t.kind === 'royalti');
-  const coinTxs = txs.filter((t) => t.kind === 'koin');
-  const totalRoyalty = royalties.reduce((sum, t) => sum + parseRpAmount(t.amount), 0);
+  let authors = [];
+  let authorsError = false;
+  try { authors = await api('/authors'); } catch (e) { authorsError = true; }
+  let novels = [];
+  try { novels = await api('/novels'); } catch (e) { novels = []; }
+  /* Royalti dibaca dari tabel author_royalties (bukan dari transaksi):
+     total author_share koin x Rp100. Bila fetch gagal, royalties
+     null dan halaman menampilkan keadaan itu secara jujur. */
+  let royalties = null;
+  let royaltiesError = false;
+  try { royalties = await api('/royalties'); } catch (e) { royaltiesError = true; }
+  const royaltyRows = Array.isArray(royalties) ? royalties : [];
+  const totalRoyaltyRp = royaltyRows.reduce((sum, r) => sum + parseRpAmount(r.author_share), 0) * 100;
+  const coinTxs = txs.filter((t) => String(t.currency || 'koin').toLowerCase() === 'koin');
+
+  const authorName = (authorId) => {
+    const a = authors.find((x) => x.id != null && String(x.id) === String(authorId));
+    if (a) return a.name || (a.username ? '@' + a.username : '-');
+    return displayUserName(authorId);
+  };
+  const royaltyDetail = (r) => {
+    const parts = [];
+    const n = novels.find((x) => x.id != null && String(x.id) === String(r.novel_id));
+    if (n) parts.push(n.title);
+    if (r.chapter_number != null) parts.push('Bab ' + r.chapter_number);
+    return parts.length ? parts.join(' · ') : '-';
+  };
+
+  /* ---- Form "Beri Koin" ---- */
+  const grantAuthors = authors.filter((a) => a.id != null);
+  const grantLabel = (a) => (a.name || '') + (a.username ? ' @' + a.username : '') || displayUserName(a.id);
+  const grantOptions = (q) => {
+    const query = String(q || '').toLowerCase();
+    return grantAuthors.filter((a) => {
+      if (!query) return true;
+      const hay = [a.display_name, a.name, a.username, a.email].filter(Boolean).join(' ').toLowerCase();
+      return hay.includes(query);
+    });
+  };
+  const grantCard = '<div class="card"><div class="card-head"><h2>Beri Koin</h2></div>' +
+    '<p class="muted">Pemberian koin/diamond gratis oleh admin, mis. untuk akun uji coba — ' +
+    'tanpa top-up atau payment gateway. Tercatat di riwayat transaksi dan audit.</p>' +
+    (authorsError
+      ? '<p class="empty">Daftar penulis gagal dimuat — pemberian koin tidak tersedia. Muat ulang halaman.</p>'
+      : '<form id="grantForm">' +
+        '<div class="form-field"><label>Cari penerima<input type="search" id="grantSearch" placeholder="Cari nama, @username, atau email..." aria-label="Cari penerima"></label></div>' +
+        '<div class="form-field"><label>Penerima<select name="author_id" id="grantAuthor" required>' +
+          grantOptions('').map((a) =>
+            '<option value="' + escHtml(a.id) + '">' + escHtml(grantLabel(a)) + '</option>').join('') +
+          '</select></label></div>' +
+        '<div class="form-grid">' +
+        '<div class="form-field"><label>Jumlah<input name="amount" type="number" min="1" step="1" required placeholder="cth. 100"></label></div>' +
+        '<div class="form-field"><label>Mata uang<select name="currency"><option value="koin" selected>Koin</option><option value="diamond">Diamond</option></select></label></div>' +
+        '</div>' +
+        '<div class="form-field"><label>Alasan / catatan<input name="reason" type="text" required minlength="3" placeholder="cth. akun uji coba"></label></div>' +
+        (lastGrantResult
+          ? '<p><strong>Berhasil:</strong> ' + fmtNum(lastGrantResult.amount) + ' ' + escHtml(lastGrantResult.currency) +
+            ' diberikan ke ' + escHtml(lastGrantResult.author) + '. Saldo baru: ' +
+            (lastGrantResult.balanceKoin != null ? fmtNum(lastGrantResult.balanceKoin) + ' koin' : '–') +
+            (lastGrantResult.balanceDiamond != null ? ' · ' + fmtNum(lastGrantResult.balanceDiamond) + ' diamond' : '') + '.</p>'
+          : '') +
+        '<button type="submit" class="btn">Beri Koin</button></form>') +
+    '</div>';
+
   app.innerHTML = pageHead('Koin, Diamond & Royalti', 'Kurs: 1 koin = Rp100 · 3 diamond = 1 koin') +
     siteGuard() +
     notice(coinWarnings.length
@@ -1010,26 +1247,76 @@ async function renderCoins() {
     '<div class="stat-grid">' +
       statCard('Total Transaksi', fmtNum(txs.length), 'dari data situs') +
       statCard('Transaksi Koin', fmtNum(coinTxs.length), 'koin') +
-      statCard('Royalti Dibayarkan', fmtRp(totalRoyalty), royalties.length + ' pembayaran') +
+      (royaltiesError
+        ? statCard('Royalti Dibayarkan', '–', 'gagal dimuat')
+        : statCard('Royalti Dibayarkan', fmtRp(totalRoyaltyRp), royaltyRows.length + ' pembayaran')) +
       statCard('Harga bab premium', '5 koin', 'bab 11+ · gratis bab 1–10') +
     '</div>' +
+    grantCard +
     '<div class="card"><div class="card-head"><h2>Royalti penulis</h2></div>' +
-    (royalties.length
-      ? '<div class="table-wrap"><table><thead><tr><th>Penerima</th><th>Detail</th><th>Tanggal</th><th class="num">Jumlah</th></tr></thead><tbody>' +
-        royalties.map((t) =>
-          '<tr><td>@' + escHtml(t.user) + '</td><td>' + escHtml(t.detail) + '</td><td>' + escHtml(t.date) + '</td>' +
-          '<td class="num">' + escHtml(t.amount) + '</td></tr>').join('') +
-        '</tbody></table></div>'
-      : '<p class="empty">Belum ada pembayaran royalti.</p>') +
-    '<p class="muted" style="margin-top:12px">Royalti dihitung dari transaksi royalti yang tercatat di situs.</p></div>' +
+    (royaltiesError
+      ? '<p class="empty">Data royalti gagal dimuat — coba muat ulang halaman.</p>'
+      : royaltyRows.length
+        ? '<div class="table-wrap"><table><thead><tr><th>Penerima</th><th>Detail</th><th>Tanggal</th><th class="num">Jumlah</th></tr></thead><tbody>' +
+          royaltyRows.map((r) =>
+            '<tr><td>' + escHtml(authorName(r.author_id)) + '</td><td>' + escHtml(royaltyDetail(r)) + '</td><td>' + escHtml(r.created_at || '') + '</td>' +
+            '<td class="num">' + fmtNum(Number(r.author_share) || 0) + ' koin</td></tr>').join('') +
+          '</tbody></table></div>'
+        : '<p class="empty">Belum ada pembayaran royalti.</p>') +
+    '<p class="muted" style="margin-top:12px">Royalti dihitung dari tabel author_royalties: total author_share koin × Rp100.</p></div>' +
     '<div class="card"><div class="card-head"><h2>Transaksi terakhir</h2></div>' +
     (txs.length
       ? '<div class="table-wrap"><table><thead><tr><th>Tanggal</th><th>Pengguna</th><th>Jenis</th><th>Detail</th><th class="num">Jumlah</th></tr></thead><tbody>' +
-        txs.map((t) =>
-          '<tr><td>' + escHtml(t.date) + '</td><td>@' + escHtml(t.user) + '</td><td>' + escHtml(t.type) + '</td>' +
-          '<td>' + escHtml(t.detail) + '</td><td class="num">' + escHtml(t.amount) + '</td></tr>').join('') +
+        txs.map((t) => {
+          const userLabel = displayUserName(t.user);
+          return '<tr><td>' + escHtml(t.date) + '</td><td>' + (userLabel === '-' ? '-' : '@' + escHtml(userLabel)) + '</td><td>' + escHtml(t.type) + '</td>' +
+          '<td>' + escHtml(t.detail) + '</td><td class="num">' + escHtml(t.amount) + '</td></tr>';
+        }).join('') +
         '</tbody></table></div>'
       : '<p class="empty">Belum ada transaksi.</p>') + '</div>';
+
+  /* ---- Wiring form "Beri Koin" ---- */
+  const grantForm = $('#grantForm');
+  if (grantForm) {
+    const drawGrantOptions = () => {
+      const sel = $('#grantAuthor');
+      const prev = sel.value;
+      const list = grantOptions($('#grantSearch').value || '');
+      sel.innerHTML = list.length ? list.map((a) =>
+        '<option value="' + escHtml(a.id) + '">' + escHtml(grantLabel(a)) + '</option>').join('')
+        : '<option value="">Tidak ada penulis yang cocok</option>';
+      if (prev && list.some((a) => String(a.id) === prev)) sel.value = prev;
+    };
+    $('#grantSearch').addEventListener('input', drawGrantOptions);
+    grantForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const authorId = String(fd.get('author_id') || '');
+      const amount = Number(fd.get('amount'));
+      const reason = String(fd.get('reason') || '').trim();
+      const currency = fd.get('currency') || 'koin';
+      if (!authorId) { toast('Pilih penerima dulu.', true); return; }
+      if (!Number.isFinite(amount) || Math.floor(amount) !== amount || amount < 1) {
+        toast('Jumlah harus bilangan bulat minimal 1.', true);
+        return;
+      }
+      if (reason.length < 3) { toast('Alasan minimal 3 karakter.', true); return; }
+      try {
+        const res = await api('/coins/grant', { method: 'POST', body: { author_id: authorId, amount, reason, currency } });
+        const newBalance = currency === 'diamond' ? res.diamond_balance : res.balance;
+        lastGrantResult = {
+          author: authorName(authorId), amount, currency,
+          balanceKoin: res.balance != null ? Number(res.balance) : null,
+          balanceDiamond: res.diamond_balance != null ? Number(res.diamond_balance) : null,
+        };
+        toast('Berhasil memberi ' + fmtNum(amount) + ' ' + currency + ' ke ' + authorName(authorId) +
+          '. Saldo baru: ' + (newBalance != null ? fmtNum(newBalance) : '–') + ' ' + currency + '.');
+        renderCoins();
+      } catch (err) {
+        toast('Gagal memberi koin: ' + err.message, true);
+      }
+    });
+  }
 }
 
 /* ---------- Banner & Event (CRUD nyata) ---------- */
