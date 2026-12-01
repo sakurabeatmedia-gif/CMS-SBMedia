@@ -335,6 +335,11 @@ async function api(path, options) {
     if (path.startsWith('/authors/') && path.endsWith('/vip')) {
       return call('/sites/' + slug + path, { method: 'POST', body: opts.body || {} });
     }
+    /* Beri/cabut sampul nama manual (klik sampul di halaman Sampul
+       Nama) — body { cover, level?, reason? }. */
+    if (path.startsWith('/authors/') && path.endsWith('/name-cover')) {
+      return call('/sites/' + slug + path, { method: 'POST', body: opts.body || {} });
+    }
     /* Tangguhkan/pulihkan novel atau satu bab. Bila Edge menjawab 501
        (migrasi Nara belum dijalankan), call() melempar pesan error
        dari server — tampilkan apa adanya, jangan klaim berhasil. */

@@ -1092,6 +1092,23 @@ function renderActivityText(
       return withReason(`Memblokir penulis ${who}`);
     case "author.unblock":
       return `Membuka blokir penulis ${who}`;
+    case "author.vip.grant":
+      return withReason(`Memberi VIP ${num(d.level)} ke penulis ${who}`);
+    case "author.vip.revoke":
+      return withReason(`Menghapus VIP penulis ${who}`);
+    case "author.name_cover.grant": {
+      const ck = String(d.cover ?? "").trim();
+      const cl = ck.startsWith("vip-")
+        ? `VIP ${ck.slice(4)}`
+        : ck === "penulis-biasa"
+        ? "Penulis Biasa"
+        : ck === "penulis-kontrak"
+        ? "Penulis Kontrak"
+        : ck || "sampul";
+      return withReason(`Memberi sampul ${cl} ke penulis ${who}`);
+    }
+    case "author.name_cover.revoke":
+      return withReason(`Menghapus sampul manual penulis ${who}`);
     case "coins.grant": {
       const cur = String(d.currency ?? "koin").trim() || "koin";
       return withReason(`Memberi ${num(d.amount)} ${cur} ke ${who}`);
@@ -2770,7 +2787,7 @@ async function handle(req: Request): Promise<Response> {
       const found = await proxyToSite(
         slug,
         "authors",
-        `select=id,username,display_name,vip_override,avatar_border,total_topup_rp&id=eq.${
+        `select=id,username,display_name,vip_override,avatar_border,name_cover,total_topup_rp&id=eq.${
           encodeURIComponent(id)
         }`,
         "GET",
@@ -2792,9 +2809,14 @@ async function handle(req: Request): Promise<Response> {
       const vipUsername = String(vipAuthor.username ?? "");
       const vipDisplayName = String(vipAuthor.display_name ?? "");
       // (b) PATCH vip_override + avatar_border.
-      const patch = level === 0
+      const patch: Record<string, unknown> = level === 0
         ? { vip_override: null, avatar_border: 0 }
         : { vip_override: level, avatar_border: level };
+      if (level === 0 && String(vipAuthor.name_cover ?? "").startsWith("vip-")) {
+        // Sampul VIP manual ikut dicabut — kalau tidak, nama penulis
+        // tetap memakai sampul VIP meski status VIP-nya sudah dihapus.
+        patch.name_cover = null;
+      }
       const upd = await proxyToSite(
         slug,
         "authors",
@@ -2846,6 +2868,175 @@ async function handle(req: Request): Promise<Response> {
         ok: true,
         author: author ?? vipAuthor,
         level,
+      });
+    }
+
+    // ----- POST /sites/:slug/authors/:id/name-cover — beri/cabut sampul nama manual -----
+    // Admin memberikan sampul nama ke penulis dari halaman Sampul Nama
+    // (klik sampul -> pilih penulis). Sampul ini LANGSUNG terpasang di
+    // nama akun penulis di website Nara (Edge Nara mengembalikan
+    // authors.name_cover; situs menampilkannya, menang atas sampul
+    // otomatis dari VIP/status).
+    // Body: { cover (string|null), level? (int 0-10, opsional), reason? }.
+    // - cover 'vip-1'..'vip-10': wajib disertai level yang sama —
+    //   vip_override = level, avatar_border = level (sampul + bingkai
+    //   + status VIP sekaligus, sama seperti Beri VIP).
+    // - cover 'penulis-biasa': level 0 (hapus VIP manual).
+    // - cover 'penulis-kontrak': tanpa level (hanya visual sampul;
+    //   TIDAK mengubah kontrak — kontrak tetap lewat Tinjau Kontrak).
+    // - cover null: cabut sampul manual (kembali ke otomatis).
+    if (
+      method === "POST" && parts.length === 5 && parts[0] === "sites" &&
+      parts[2] === "authors" && parts[4] === "name-cover"
+    ) {
+      const slug = parts[1];
+      const id = parts[3];
+      if (
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+          .test(id)
+      ) {
+        return err(req, 400, "id penulis wajib diisi (uuid).");
+      }
+      const body = (await readJsonBody(req)) ?? {};
+      const cover = body.cover === null
+        ? null
+        : String(body.cover ?? "").trim();
+      const COVERS = [
+        "vip-1", "vip-2", "vip-3", "vip-4", "vip-5",
+        "vip-6", "vip-7", "vip-8", "vip-9", "vip-10",
+        "penulis-biasa", "penulis-kontrak",
+      ];
+      if (cover !== null && !COVERS.includes(cover)) {
+        return err(
+          req,
+          400,
+          "cover tidak dikenal (vip-1..vip-10, penulis-biasa, penulis-kontrak, atau null).",
+        );
+      }
+      // level: bila ada, harus int 0-10. Sampul VIP wajib bawa level
+      // yang sama; penulis-biasa = level 0; kontrak = tanpa level.
+      let level: number | null = null;
+      let levelGiven = false;
+      if (body.level !== undefined && body.level !== null) {
+        level = Number(body.level);
+        if (!Number.isInteger(level) || level < 0 || level > 10) {
+          return err(req, 400, "level harus bilangan bulat 0-10.");
+        }
+        levelGiven = true;
+      }
+      if (cover !== null && cover.startsWith("vip-")) {
+        const want = Number(cover.slice(4));
+        if (!levelGiven || level !== want) {
+          return err(
+            req,
+            400,
+            "sampul VIP harus disertai level yang sama (sampul vip-N = level N).",
+          );
+        }
+      }
+      if (cover === "penulis-biasa" && levelGiven && level !== 0) {
+        return err(
+          req,
+          400,
+          "sampul penulis biasa = hapus VIP (level harus 0).",
+        );
+      }
+      const reason = String(body.reason ?? "").trim();
+      // (a) Penulis harus ada (ambil username/display_name untuk audit).
+      const found = await proxyToSite(
+        slug,
+        "authors",
+        `select=id,username,display_name,name_cover,vip_override,avatar_border&id=eq.${
+          encodeURIComponent(id)
+        }`,
+        "GET",
+        null,
+      );
+      if (found.status >= 400) {
+        const msgA = JSON.stringify(found.data ?? "");
+        if (
+          /name_cover|column.*does not exist|PGRST204/i.test(msgA)
+        ) {
+          return err(
+            req,
+            501,
+            "Fitur sampul nama belum tersedia di situs ini (kolom name_cover belum ada di tabel authors — jalankan migrasi supabase-migration-2026-12-01-name-cover.sql di Supabase Nara).",
+          );
+        }
+        return found.status === 404
+          ? err(req, 404, "Penulis tidak ditemukan.")
+          : json(req, found.status, {
+            ok: false,
+            error: "Gagal memeriksa penulis.",
+            data: found.data,
+          });
+      }
+      if (!Array.isArray(found.data) || found.data.length === 0) {
+        return err(req, 404, "Penulis tidak ditemukan.");
+      }
+      const ncAuthor = found.data[0] as Record<string, unknown>;
+      const ncUsername = String(ncAuthor.username ?? "");
+      const ncDisplayName = String(ncAuthor.display_name ?? "");
+      // (b) PATCH name_cover (+ vip_override/avatar_border bila level diberi).
+      const patch: Record<string, unknown> = { name_cover: cover };
+      if (levelGiven && level !== null) {
+        patch.vip_override = level === 0 ? null : level;
+        patch.avatar_border = level;
+      }
+      const upd = await proxyToSite(
+        slug,
+        "authors",
+        `id=eq.${encodeURIComponent(id)}`,
+        "PATCH",
+        patch,
+      );
+      if (upd.status >= 400) {
+        // Kolom belum ada di Nara (migrasi name_cover belum dijalankan):
+        // PostgREST menolak kolom tak dikenal (PGRST204 / 400).
+        const msg = JSON.stringify(upd.data ?? "");
+        if (
+          upd.status === 404 ||
+          /name_cover|column.*does not exist|PGRST204/i.test(msg)
+        ) {
+          return err(
+            req,
+            501,
+            "Fitur sampul nama belum tersedia di situs ini (kolom name_cover belum ada di tabel authors — jalankan migrasi supabase-migration-2026-12-01-name-cover.sql di Supabase Nara).",
+          );
+        }
+        return json(req, upd.status, {
+          ok: false,
+          error: cover === null
+            ? "Gagal mencabut sampul nama penulis."
+            : "Gagal memberi sampul nama ke penulis.",
+          data: upd.data,
+        });
+      }
+      const author = (Array.isArray(upd.data) ? upd.data[0] : upd.data) as
+        | Record<string, unknown>
+        | undefined;
+      // (c) Audit + respons.
+      await writeAudit({
+        admin_email: admin.email,
+        action: cover === null
+          ? "author.name_cover.revoke"
+          : "author.name_cover.grant",
+        site_slug: slug,
+        target_type: "author",
+        target_id: id,
+        detail: {
+          username: ncUsername,
+          display_name: ncDisplayName,
+          cover,
+          level: levelGiven ? level : null,
+          reason,
+        },
+      });
+      return json(req, 200, {
+        ok: true,
+        author: author ?? ncAuthor,
+        cover,
+        level: levelGiven ? level : null,
       });
     }
 
