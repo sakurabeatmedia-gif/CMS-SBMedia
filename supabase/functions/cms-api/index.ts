@@ -552,8 +552,9 @@ async function normalizeCoinRows(
   // ref_id tersimpan di DB TIDAK diubah — hanya kolom tampilan
   // `detail` yang diganti. Bila novel tidak ketemu: "Buka bab N".
   // Bila ref_id bukan pola itu, tampilkan label jenis dari source
-  // (bukan ref_id mentah) — kecuali admin_grant, yang ref_id-nya
-  // memang alasan pemberian dari admin (teks manusiawi).
+  // (bukan ref_id mentah) — kecuali admin_grant, yang detail-nya
+  // menjadi "Pemberian admin: <alasan dari ref_id>" (atau
+  // "Pemberian admin" bila alasan kosong).
   const UUID_CHAPTER_RE =
     /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(\d+)$/i;
   const COIN_SOURCE_LABELS: Record<string, string> = {
@@ -603,8 +604,16 @@ async function normalizeCoinRows(
     }
     for (const r of rows) {
       if (parsed.some((p) => p.row === r)) continue;
-      // admin_grant: detail sudah = alasan admin (teks manusiawi).
-      if (String(r.source ?? "") === "admin_grant") continue;
+      // admin_grant: ref_id menyimpan alasan pemberian admin (teks
+      // manusiawi). Tampilkan "Pemberian admin: <alasan>"; bila
+      // alasan kosong (baris lama tanpa ref_id), tampilkan
+      // "Pemberian admin" — jangan pernah tampilkan string source
+      // mentah "admin_grant" di kolom Detail.
+      if (String(r.source ?? "") === "admin_grant") {
+        const reason = String(r.ref_id ?? "").trim();
+        r.detail = reason ? `Pemberian admin: ${reason}` : "Pemberian admin";
+        continue;
+      }
       const label = COIN_SOURCE_LABELS[String(r.source ?? "")] ??
         String(r.source ?? "");
       if (label) r.detail = label;
@@ -1980,10 +1989,40 @@ async function handle(req: Request): Promise<Response> {
           data,
         });
       }
+      // Jumlah kata per bab: RPC Nara `chapter_word_counts(p_novel_id)`
+      // mengembalikan {chapter_id, word_count} (migrasi
+      // 2026-12-01-wordcounts, GRANT EXECUTE ke anon+authenticated).
+      // Bila RPC gagal/belum ada di DB, word_count = null — frontend
+      // tampilkan '–', bukan 0 yang menyesatkan.
+      const wcMap = new Map<string, number>();
+      try {
+        const wc = await siteRpc(slug, "chapter_word_counts", {
+          p_novel_id: id,
+        });
+        if (wc.status < 400 && Array.isArray(wc.data)) {
+          for (const r of wc.data as Record<string, unknown>[]) {
+            const wid = String(r.chapter_id ?? "");
+            if (wid) wcMap.set(wid, Number(r.word_count) || 0);
+          }
+        } else {
+          console.error(
+            "[cms-api] chapter_word_counts gagal:",
+            wc.status,
+            wc.data,
+          );
+        }
+      } catch (e) {
+        console.error("[cms-api] chapter_word_counts gagal:", e);
+      }
+      const chapters = (Array.isArray(data) ? data : []).map((c) => {
+        const row = c as Record<string, unknown>;
+        const wc = wcMap.get(String(row.id ?? ""));
+        return { ...row, word_count: wc === undefined ? null : wc };
+      });
       return json(req, 200, {
         ok: true,
         novel: { id: novelRow.id, title: novelRow.title ?? "" },
-        chapters: Array.isArray(data) ? data : [],
+        chapters,
       });
     }
 

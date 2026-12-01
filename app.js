@@ -1099,7 +1099,6 @@ async function renderNovelDetail(id) {
   const list = (Array.isArray(chapters) ? chapters : []).slice()
     .sort((a, b) => (a.chapter_number || 0) - (b.chapter_number || 0));
   const totalBab = chapters === null ? novel.chapters : list.length;
-  const hasWordCount = list.some((c) => c.word_count != null);
   const suspended = novel.status === 'suspended';
   const chapterPriceLabel = (c) => {
     if (c.coin_price == null) return '–';
@@ -1131,15 +1130,14 @@ async function renderNovelDetail(id) {
       ? '<p class="empty">Daftar bab gagal dimuat: ' + escHtml(chaptersError) + '</p>'
       : (list.length === 0
         ? '<p class="empty">Belum ada bab.</p>'
-        : '<div class="table-wrap"><table><thead><tr><th>Bab</th><th>Judul</th><th>Status</th><th class="num">Harga</th>' +
-          (hasWordCount ? '<th class="num">Jumlah kata</th>' : '') + '<th>Aksi</th></tr></thead><tbody>' +
+        : '<div class="table-wrap"><table><thead><tr><th>Bab</th><th>Judul</th><th>Status</th><th class="num">Harga</th><th class="num">Jumlah kata</th><th>Aksi</th></tr></thead><tbody>' +
           list.map((c) =>
             '<tr><td>Bab ' + (c.chapter_number != null ? c.chapter_number : '–') + '</td>' +
             '<td><strong>' + escHtml(c.title || '(tanpa judul)') + '</strong>' +
             (c.status === 'suspended' && c.suspended_reason ? '<br><small>Alasan: ' + escHtml(c.suspended_reason) + '</small>' : '') + '</td>' +
             '<td>' + chapterStatusBadge(c.status) + '</td>' +
             '<td class="num">' + chapterPriceLabel(c) + '</td>' +
-            (hasWordCount ? '<td class="num">' + (c.word_count != null ? fmtNum(Number(c.word_count)) : '–') + '</td>' : '') +
+            '<td class="num">' + (c.word_count != null ? fmtNum(Number(c.word_count)) : '–') + '</td>' +
             '<td><button class="btn btn-small" type="button" data-view-chapter="' + escHtml(c.id) + '">Lihat Isi</button> ' +
             (c.status === 'suspended'
               ? '<button class="btn btn-small btn-success" type="button" data-unsuspend-chapter="' + escHtml(c.id) + '">Pulihkan</button> '
@@ -1729,11 +1727,26 @@ async function renderCoins() {
   };
 
   /* Detail transaksi: Edge sudah memetakan detail ("Judul Novel ·
-     Bab N") — pakai apa adanya. Bila belum (detail kosong), petakan
-     ref_id "<uuid>:<nomor>" memakai daftar novel yang sudah dimuat;
+     Bab N", atau "Pemberian admin: <alasan>" untuk admin_grant) —
+     pakai apa adanya. Bila belum (detail kosong), petakan ref_id
+     "<uuid>:<nomor>" memakai daftar novel yang sudah dimuat;
      bila novel tidak ketemu, "Buka bab N"; bila ref_id bukan pola
-     itu, label jenis dari source. Jangan pernah tampilkan UUID mentah. */
+     itu, label jenis dari source. Jangan pernah tampilkan UUID
+     mentah atau string source mentah ("admin_grant"). */
   const txDetail = (t) => {
+    const src = String(t.source || t.kind || t.type || '').trim();
+    /* admin_grant: alasan pemberian ada di ref_id. Edge baru sudah
+       memetakan detail ke "Pemberian admin: <alasan>" — pakai apa
+       adanya. Bila Edge lama (detail = alasan mentah, atau detail
+       = string source mentah), petakan di sini. */
+    if (src === 'admin_grant') {
+      const d = String(t.detail || '').trim();
+      if (/^pemberian admin/i.test(d)) return d;
+      const reason = String(t.ref_id || '').trim();
+      if (reason && !isUuid(reason)) return 'Pemberian admin: ' + reason;
+      if (d && d.toLowerCase() !== 'admin_grant' && !isUuid(d)) return 'Pemberian admin: ' + d;
+      return 'Pemberian admin';
+    }
     const d = String(t.detail || '').trim();
     if (d && !/^ref:/i.test(d) && !isUuid(d)) return d;
     const ref = String(t.ref_id || '');
