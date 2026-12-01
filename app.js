@@ -149,6 +149,20 @@ function closeModal() { $('#modalOverlay').hidden = true; }
 $('#modalClose').addEventListener('click', closeModal);
 $('#modalOverlay').addEventListener('click', (e) => { if (e.target === $('#modalOverlay')) closeModal(); });
 
+/* Klik tombol tutup pada kotak notice: hapus kotaknya dari DOM dan
+   catat key-nya di sessionStorage supaya tidak muncul lagi di sesi ini
+   (halaman di-render ulang lewat innerHTML tiap navigasi, jadi helper
+   notice() yang mencegah kotak muncul kembali). */
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('.notice-close');
+  if (!btn) return;
+  const box = btn.closest('.notice');
+  if (!box) return;
+  const key = box.getAttribute('data-notice');
+  if (key) sessionStorage.setItem('cms_notice_closed_' + key, '1');
+  box.remove();
+});
+
 /* ============================================================
    SESI ADMIN
    Satu akun admin: Google dewikarina036@gmail.com (Dewi Karina).
@@ -822,18 +836,31 @@ function statusBadge(status) {
   return '<span class="badge ' + (map[status] || 'badge-gray') + '">' + escHtml(status) + '</span>';
 }
 
+/* ---------- Notice yang bisa ditutup ----------
+   notice(html, key, extraClass): render kotak .notice dengan tombol
+   tutup (×) di kanan atas. Bila key sudah ditutup di sesi ini
+   (sessionStorage) atau isi html kosong/blank, kembalikan string
+   kosong — jangan pernah render kotak kosong. */
+function notice(html, key, extraClass) {
+  if (!html || !String(html).trim()) return '';
+  if (key && sessionStorage.getItem('cms_notice_closed_' + key)) return '';
+  return '<div class="notice' + (extraClass ? ' ' + extraClass : '') + '"' +
+    (key ? ' data-notice="' + escHtml(key) + '"' : '') + '>' + html +
+    '<button type="button" class="notice-close" aria-label="Tutup pemberitahuan">&times;</button></div>';
+}
+
 function demoNotice() {
   if (CMS_API_URL) return '';
-  return '<div class="notice">Mode demo — data di halaman ini contoh dan perubahan hanya tersimpan lokal di browser ini. ' +
-    'Sambungkan CMS_API_URL ke Edge Function CMS untuk data nyata.</div>';
+  return notice('Mode demo — data di halaman ini contoh dan perubahan hanya tersimpan lokal di browser ini. ' +
+    'Sambungkan CMS_API_URL ke Edge Function CMS untuk data nyata.', 'demo');
 }
 
 function siteGuard() {
   const site = getActiveSite();
   if (site.connected) return '';
-  return '<div class="notice warning">Situs "' + escHtml(site.name) + '" belum terhubung. ' +
+  return notice('Situs "' + escHtml(site.name) + '" belum terhubung. ' +
     'Ini situs contoh — hubungkan dulu lewat halaman Situs (kredensial Supabase situs ' +
-    'disimpan sebagai secrets di Edge Function, bukan di sini).</div>';
+    'disimpan sebagai secrets di Edge Function, bukan di sini).', 'siteguard', 'warning');
 }
 
 /* ---------- Dashboard ---------- */
@@ -893,8 +920,8 @@ async function renderSites() {
   const sites = await api('/sites');
   app.innerHTML = pageHead('Situs', 'Semua situs yang dikelola CMS ini. Satu panel, satu login.', '<button class="btn" id="btnAddSite" type="button">Tambah Situs</button>') +
     demoNotice() +
-    '<div class="notice">Kredensial Supabase tiap situs disimpan sebagai secrets di Edge Function, bukan di sini. ' +
-    'Form tambah situs hanya menyimpan nama, slug, domain, dan jenis.</div>' +
+    notice('Kredensial Supabase tiap situs disimpan sebagai secrets di Edge Function, bukan di sini. ' +
+    'Form tambah situs hanya menyimpan nama, slug, domain, dan jenis.', 'sites-creds') +
     '<div class="card"><ul class="list">' + sites.map((s) =>
       '<li><div class="list-body"><div class="list-title">' + escHtml(s.name) +
       ' <span class="badge ' + (s.connected ? 'badge-green' : 'badge-gray') + '">' + (s.connected ? 'Terhubung' : 'Belum terhubung') + '</span></div>' +
@@ -1028,9 +1055,9 @@ async function renderAuthors() {
         : '<span class="muted">—</span>') + '</td>' +
       '<td>' + escHtml(a.joined) + '</td></tr>').join('') +
     '</tbody></table></div></div>' +
-    '<div class="notice">Label: <strong>Penulis Nara</strong> = penulis kontrak Nara Novel, ' +
+    notice('Label: <strong>Penulis Nara</strong> = penulis kontrak Nara Novel, ' +
     '<strong>Penulis Lepas</strong> = menulis tanpa kontrak, <strong>Pembaca</strong> = akun pembaca biasa. ' +
-    'Kolom VIP hanya menampilkan level/frame VIP penulis bila ada di data situs — sistem VIP dikelola terpisah, bukan dari sini.</div>';
+    'Kolom VIP hanya menampilkan level/frame VIP penulis bila ada di data situs — sistem VIP dikelola terpisah, bukan dari sini.', 'penulis-label');
 }
 
 /* ---------- Tinjau Kontrak ---------- */
@@ -1163,9 +1190,9 @@ async function renderCoins() {
   const totalRoyalty = 1284000 + 3421000 + 1879000; // demo: jumlah royalti Nov 2026
   app.innerHTML = pageHead('Koin, Diamond & Royalti', 'Kurs: 1 koin = Rp100 · 3 diamond = 1 koin') +
     demoNotice() + siteGuard() +
-    (coinWarnings.length
-      ? '<div class="notice warning">Perhatian dari server: ' + coinWarnings.map((w) => escHtml(w)).join(' · ') + '</div>'
-      : '') +
+    notice(coinWarnings.length
+      ? 'Perhatian dari server: ' + coinWarnings.map((w) => escHtml(w)).join(' · ')
+      : '', 'coin-warnings', 'warning') +
     '<div class="stat-grid">' +
       statCard('Koin beredar (Nov)', fmtNum(48230), 'koin dibeli pembaca') +
       statCard('Diamond ditukar (Nov)', fmtNum(9150), '≈ ' + fmtNum(3050) + ' koin') +
