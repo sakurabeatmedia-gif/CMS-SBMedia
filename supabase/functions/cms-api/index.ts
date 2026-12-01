@@ -1196,6 +1196,8 @@ function renderActivityText(
         : "";
       return withReason(`Menolak kontrak${what}${w}`);
     }
+    case "upload.image":
+      return `Mengunggah gambar ${q(d.path)}`;
     case "chat.delete":
       return "Menghapus pesan chat";
     case "chat.mute":
@@ -1680,6 +1682,107 @@ async function handle(req: Request): Promise<Response> {
         detail: { title: String(deleted.title ?? "") },
       });
       return json(req, 200, { ok: true, deleted: id });
+    }
+
+    // ----- POST /sites/:slug/uploads — unggah gambar langsung dari panel -----
+    // Supaya admin TIDAK perlu lagi menempel URL Supabase secara manual
+    // untuk gambar banner: pilih file di panel -> Edge mengunggahnya ke
+    // Storage situs (bucket `covers`, folder `banners/`) memakai
+    // service_role key server-side, lalu mengembalikan URL publiknya.
+    // Body: { filename, content_type, data (base64 TANPA awalan data:),
+    // bucket? (default "covers"), prefix? (default "banners/") }.
+    // Batas: hanya gambar (jpeg/png/webp/gif), base64 maks 5 MB.
+    if (
+      method === "POST" && parts.length === 3 && parts[0] === "sites" &&
+      parts[2] === "uploads"
+    ) {
+      const slug = parts[1];
+      const body = await readJsonBody(req);
+      const ALLOWED_TYPES: Record<string, string> = {
+        "image/jpeg": "jpg",
+        "image/png": "png",
+        "image/webp": "webp",
+        "image/gif": "gif",
+      };
+      const contentType = String(body.content_type ?? "").toLowerCase();
+      const ext = ALLOWED_TYPES[contentType];
+      if (!ext) {
+        return err(
+          req,
+          400,
+          "Tipe gambar tidak didukung — pakai JPG, PNG, WebP, atau GIF.",
+        );
+      }
+      const dataB64 = String(body.data ?? "").replace(
+        /^data:image\/[a-z]+;base64,/i,
+        "",
+      );
+      if (!dataB64 || dataB64.length > 5_000_000) {
+        return err(
+          req,
+          400,
+          "Data gambar kosong atau terlalu besar (maks ~3,5 MB).",
+        );
+      }
+      let bytes: Uint8Array;
+      try {
+        const bin = atob(dataB64);
+        bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      } catch (_e) {
+        return err(req, 400, "Data gambar bukan base64 yang valid.");
+      }
+      const credsRes = siteCredentials(slug);
+      if ("error" in credsRes) {
+        return err(req, 500, "Kredensial situs belum disetel sebagai secret.");
+      }
+      const serviceKey = credsRes.creds.serviceRoleKey;
+      if (!serviceKey) {
+        return err(
+          req,
+          501,
+          "Service role key situs belum disetel — unggah gambar belum bisa dipakai untuk situs ini.",
+        );
+      }
+      const bucket = String(body.bucket ?? "covers").replace(/[^a-z0-9_-]/gi, "") || "covers";
+      const prefix = String(body.prefix ?? "banners/")
+        .replace(/^\/+|\/+$/g, "");
+      const rand = Math.random().toString(36).slice(2, 10);
+      const path = `${prefix ? prefix + "/" : ""}${Date.now()}-${rand}.${ext}`;
+      const up = await fetch(
+        `${credsRes.creds.url}/storage/v1/object/${bucket}/${path}`,
+        {
+          method: "POST",
+          headers: {
+            apikey: serviceKey,
+            Authorization: `Bearer ${serviceKey}`,
+            "Content-Type": contentType,
+            "x-upsert": "true",
+          },
+          body: bytes,
+        },
+      );
+      if (!up.ok) {
+        const msg = (await up.text().catch(() => "")).slice(0, 300);
+        return json(req, 502, {
+          ok: false,
+          error: `Gagal mengunggah ke Storage situs (${up.status}). ${msg}`,
+        });
+      }
+      await writeAudit({
+        admin_email: admin.email,
+        action: "upload.image",
+        site_slug: slug,
+        target_type: "storage_object",
+        target_id: path,
+        detail: { bucket, path, content_type: contentType },
+      });
+      return json(req, 200, {
+        ok: true,
+        url: `${credsRes.creds.url}/storage/v1/object/public/${bucket}/${path}`,
+        path,
+        bucket,
+      });
     }
 
     // ----- GET /sites/:slug/table/:table — proxy baca generik -----

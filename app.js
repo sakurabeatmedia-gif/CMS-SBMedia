@@ -332,6 +332,11 @@ async function api(path, options) {
       const row = dataOf(created, kind === 'Banner' ? 'banner' : 'event') || created;
       return normBannerEvent(row, kind);
     }
+    /* Unggah gambar langsung dari panel (banner) — Edge mengunggah ke
+       Storage situs dan mengembalikan URL publiknya. */
+    if (path === '/uploads') {
+      return call('/sites/' + slug + '/uploads', { method: 'POST', body: opts.body || {} });
+    }
     if (path === '/coins/grant') {
       return call('/sites/' + slug + '/coins/grant', { method: 'POST', body: opts.body || {} });
     }
@@ -2588,7 +2593,9 @@ async function renderBanners() {
       const dateRange = (b.starts_at || b.ends_at)
         ? 'Berlaku: ' + (b.starts_at ? escHtml(String(b.starts_at).slice(0, 10)) : '—') + ' – ' + (b.ends_at ? escHtml(String(b.ends_at).slice(0, 10)) : '—')
         : (b.until ? 'Sampai ' + escHtml(b.until) : '');
-      return '<li><div class="list-body"><div class="list-title">' + escHtml(b.title) + ' ' +
+      return '<li><div class="list-body">' +
+      (b.kind === 'Banner' && b.image_url ? '<div><img src="' + escHtml(b.image_url) + '" alt="" style="max-width:220px;max-height:110px;border-radius:8px;margin-bottom:6px" loading="lazy"></div>' : '') +
+      '<div class="list-title">' + escHtml(b.title) + ' ' +
       '<span class="badge ' + (b.kind === 'Banner' ? 'badge-blue' : 'badge-amber') + '">' + escHtml(b.kind) + '</span>' +
       (b.badge ? ' <span class="badge">' + escHtml(b.badge) + '</span>' : '') + '</div>' +
       (b.description ? '<div>' + escHtml(b.description) + '</div>' : '') +
@@ -2664,7 +2671,10 @@ function showBannerForm(item) {
     '<div data-kind-section="Banner">' +
     '<div class="form-field"><label>Lencana (teks kecil di atas judul)<input name="badge" value="' + escHtml(item ? item.badge : '') + '" placeholder="cth. ★ EVENT UTAMA • SETIAP 3 BULAN"></label></div>' +
     '<div class="form-field"><label>Subjudul<textarea name="subtitle" rows="2" placeholder="cth. Juara 1 Rp 5.000.000 + Kontrak Penerbitan SB_Media.">' + escHtml(item ? item.subtitle : '') + '</textarea></label></div>' +
-    '<div class="form-field"><label>URL gambar<input name="image_url" type="url" value="' + escHtml(item ? item.image_url : '') + '" placeholder="https://…"></label></div>' +
+    '<div class="form-field"><label>Gambar banner — unggah langsung dari perangkat<input type="file" id="bannerImgFile" accept="image/jpeg,image/png,image/webp,image/gif"></label>' +
+    '<div id="bannerImgPreview" style="margin-top:6px">' + (item && item.image_url ? '<img src="' + escHtml(item.image_url) + '" alt="" style="max-width:100%;max-height:160px;border-radius:8px">' : '') + '</div>' +
+    '<p class="muted" id="bannerImgStatus">Pilih gambar — otomatis diunggah ke situs dan URL-nya terisi sendiri. Maks ~3,5 MB (JPG/PNG/WebP/GIF).</p></div>' +
+    '<div class="form-field"><label>atau tempel URL gambar<input name="image_url" id="bannerImgUrl" type="url" value="' + escHtml(item ? item.image_url : '') + '" placeholder="https://…"></label></div>' +
     '<div class="form-grid">' +
     '<div class="form-field"><label>Tombol 1 — teks<input name="btn1_text" value="' + escHtml(item ? item.btn1_text : '') + '" placeholder="cth. Ikut Event →"></label></div>' +
     '<div class="form-field"><label>Tombol 1 — tujuan<select name="btn1_target">' + targetOptions(item ? item.btn1_target : 'tulis') + '</select></label></div>' +
@@ -2692,6 +2702,38 @@ function showBannerForm(item) {
   syncKind();
   const kindSel = document.querySelector('#bannerKindSelect');
   if (kindSel) kindSel.addEventListener('change', syncKind);
+  /* Unggah gambar langsung: pilih file -> tampilkan pratinjau -> unggah
+     ke Storage situs lewat Edge -> URL publik terisi otomatis di kolom
+     URL (kolom manual tetap ada sebagai cadangan). */
+  const fileInput = document.querySelector('#bannerImgFile');
+  const urlInput = document.querySelector('#bannerImgUrl');
+  const statusEl = document.querySelector('#bannerImgStatus');
+  const previewEl = document.querySelector('#bannerImgPreview');
+  if (fileInput) fileInput.addEventListener('change', async () => {
+    const f = fileInput.files && fileInput.files[0];
+    if (!f) return;
+    if (f.size > 3500000) {
+      if (statusEl) statusEl.textContent = 'Gambar terlalu besar — maks ~3,5 MB.';
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const dataUrl = String(reader.result || '');
+      if (previewEl) previewEl.innerHTML = '<img src="' + escHtml(dataUrl) + '" alt="" style="max-width:100%;max-height:160px;border-radius:8px">';
+      if (statusEl) statusEl.textContent = 'Mengunggah ' + f.name + '…';
+      try {
+        const b64 = (dataUrl.split(',')[1] || '');
+        const r = await api('/uploads', { method: 'POST', body: { filename: f.name, content_type: f.type, data: b64 } });
+        const url = r && r.url;
+        if (!url) throw new Error('Server tidak mengembalikan URL gambar.');
+        if (urlInput) urlInput.value = url;
+        if (statusEl) statusEl.textContent = 'Gambar terunggah — URL terisi otomatis.';
+      } catch (err) {
+        if (statusEl) statusEl.textContent = 'Gagal mengunggah: ' + err.message + ' — coba tempel URL manual di bawah.';
+      }
+    };
+    reader.readAsDataURL(f);
+  });
   $('#cancelBanner').addEventListener('click', closeModal);
   $('#bannerForm').addEventListener('submit', async (e) => {
     e.preventDefault();
