@@ -16,7 +16,7 @@
       <span class="logo-text">SB Media <strong>CMS</strong></span>
     </div>
     <h1>Satu panel untuk semua situs</h1>
-    <p class="login-sub">Panel CMS SB Media yang berjalan di atas ForgeBase (proyek cms-sbmedia-live), bukan Supabase.</p>
+    <p class="login-sub">Panel CMS SB Media yang berjalan di atas ForgeBase (proyek cms-sbmedia-dewikarina).</p>
     <label for="fbEmail" style="display:block;text-align:left;margin:8px 0 4px">Email ForgeBase</label>
     <input id="fbEmail" type="email" placeholder="email ForgeBase" autocomplete="username" style="width:100%;padding:10px;border:1px solid #ccc;border-radius:6px">
     <label for="fbPassword" style="display:block;text-align:left;margin:8px 0 4px">Kata sandi ForgeBase</label>
@@ -138,6 +138,9 @@
 <!-- Toast -->
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-<script src="app.js?v=forgebase-live1"></script>
+<!-- Ref proyek ForgeBase — ubah nilai ini bila panel dipakai di proyek
+     lain (override; default di app.js: cms-sbmedia-dewikarina). -->
+<script>window.CMS_FB_REF = 'cms-sbmedia-dewikarina';</script>
+<script src="app.js?v=forgebase-live2"></script>
 </body>
 </html>

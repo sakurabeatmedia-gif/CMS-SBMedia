@@ -17,8 +17,5 @@ logs/
 .DS_Store
 Thumbs.db
 
-# Supabase CLI — file sementara lokal
-supabase/.temp/
-
 # Catatan internal agen — tidak ikut deploy
 hidden_files/

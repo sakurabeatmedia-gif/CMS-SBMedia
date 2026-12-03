@@ -2,31 +2,36 @@
    CMS SB Media — app.js (FORGEBASE LIVE PORT)
    SPA hash-routing, tanpa build step.
 
-   PORT FORGEBASE — BUKAN panel Supabase asli:
-   - TIDAK ada key / token / URL Supabase di file ini.
+   PORT FORGEBASE:
+   - TIDAK ada key / token / URL eksternal di file ini.
    - Frontend memanggil ForgeBase di FB_BASE (proyek FB_REF)
      lewat REST otomatis + edge function ForgeBase.
    - Login memakai email + kata sandi akun ForgeBase
      (POST /auth/login, jatuh ke /auth/admin/login di build lama —
      endpoint login konsol ForgeBase, berlaku untuk semua akun,
-     bukan hanya admin); JWT disimpan
-     sebagai sesi di localStorage — Google OAuth TIDAK ADA di ForgeBase.
+     bukan hanya admin); HANYA login email — tidak ada login Google.
+     JWT disimpan sebagai sesi di localStorage.
    - Panel ini hanya memakai data nyata dari proyek ForgeBase
      (mode contoh dihapus total, Des 2026).
    ============================================================ */
 'use strict';
 
 /* ============================================================
-   FORGEBASE LIVE PORT — panel nyata yang bicara ke ForgeBase,
-   bukan ke Supabase. Proyek data nyata: cms-sbmedia-live.
-   Login DITURUNKAN: Google OAuth TIDAK ADA di ForgeBase, jadi
-   login memakai email + kata sandi akun ForgeBase
+   FORGEBASE LIVE PORT — panel nyata yang bicara ke ForgeBase.
+   Proyek data nyata: cms-sbmedia-dewikarina
+   (proyek BARU atas nama dewikarina036@gmail.com; proyek lama
+   milik cms-public2 sudah tidak bisa dibuka lagi).
+   Login memakai email + kata sandi akun ForgeBase
    (POST /auth/login, fallback /auth/admin/login). API key proyek TIDAK ditulis di
    file ini — isi FB_APIKEY dari pengaturan proyek ForgeBase
-   (cms-sbmedia-live) sebelum dipakai, atau andalkan JWT login.
+   (cms-sbmedia-dewikarina) sebelum dipakai, atau andalkan JWT login.
    ============================================================ */
-const FB_BASE = 'https://forge.sbmedia.my.id';
-const FB_REF = 'cms-sbmedia-live';
+/* Ref proyek ForgeBase — CARA MENGUBAH: (1) ubah nilai default di
+   bawah ini, ATAU (2) set window.CMS_FB_REF di index.html sebelum
+   app.js dimuat (override menang). Default: cms-sbmedia-dewikarina.
+   Fallback bila proyek itu belum dibuat: cms-sbmedia2. */
+const FB_BASE = 'https://forgebase.sbmedia.my.id';
+const FB_REF = (typeof window !== 'undefined' && window.CMS_FB_REF) || 'cms-sbmedia-dewikarina';
 const FB_APIKEY = '';
 const CMS_API_URL = FB_BASE;
 
@@ -227,6 +232,21 @@ async function api(path, options) {
       body: isForm ? b : (b !== undefined ? JSON.stringify(b) : undefined),
     });
     const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      /* JWT habis (ForgeBase: 15 menit, lihat README) atau tidak valid.
+         Panel TIDAK me-refresh token diam-diam (tidak ada panggilan
+         /auth/refresh di file ini — refreshToken yang tersimpan di sesi
+         tidak pernah dipakai). Hapus sesi dan kembalikan ke layar login
+         supaya user masuk ulang dengan jelas, bukan error samar di
+         tiap halaman. */
+      clearSession();
+      /* showLogin dideklarasi di bawah (function declaration, hoisted di
+         browser); guard typeof supaya cabang ini tetap aman bila app.js
+         dimuat terpotong (mis. harness offline yang memotong sebelum
+         ROUTER — di sana sesi tetap terhapus + error tetap dilempar). */
+      if (typeof showLogin === 'function') showLogin();
+      throw new Error('Sesi habis — silakan masuk kembali.');
+    }
     if (!res.ok) throw new Error((data && data.error) || ('ForgeBase gagal: HTTP ' + res.status));
     return data;
   };
@@ -364,7 +384,7 @@ async function api(path, options) {
     }
     if (path.startsWith('/chat/') && path.endsWith('/mute')) {
       const id = path.split('/')[2];
-      const hours = Number((body && body.hours) || 24);
+      const hours = (body && body.duration) ? parseMuteHours(body.duration) : Number((body && body.hours) || 24);
       const until = new Date(Date.now() + hours * 3600 * 1000).toISOString();
       return rest('/api/v1/' + FB_REF + '/tables/chat_mutes', 'POST', { site_slug: slug, author_id: id, muted_until: until, reason: (body && body.reason) || 'Muted dari CMS' });
     }
@@ -457,7 +477,12 @@ async function api(path, options) {
     if (path.startsWith('/authors/') && path.endsWith('/name-cover')) {
       const id = path.split('/')[2];
       const cover = body.cover || null;
-      const patch = { label: cover === 'penulis-kontrak' ? 'Penulis Nara' : (cover === 'penulis-biasa' ? 'Penulis Lepas' : 'Penulis Lepas') };
+      /* Simpan nilai sampulnya (dulu HANYA label yang diubah, cover
+         tidak pernah tersimpan) + sinkronkan level VIP untuk sampul
+         vip-N, seperti cms-api. */
+      const patch = { label: cover === 'penulis-kontrak' ? 'Penulis Nara' : 'Penulis Lepas', name_cover: cover };
+      const vipMatch = cover ? /^vip-(\d+)$/.exec(cover) : null;
+      if (vipMatch) { patch.vip_override = Number(vipMatch[1]); patch.avatar_border = Number(vipMatch[1]); }
       const updated = await rest('/api/v1/' + FB_REF + '/tables/authors?id=eq.' + encodeURIComponent(id), 'PATCH', patch);
       return updated[0] || updated;
     }
@@ -469,6 +494,17 @@ async function api(path, options) {
       const novel = novelRows[0] || {};
       return rest('/api/v1/' + FB_REF + '/tables/contracts', 'POST', { site_slug: slug, author_id: id, author_name: author.display_name || author.username || '', novel_id: String(body.novel_id || ''), novel_title: novel.title || '', status: 'approved', note: body.note || 'Kontrak langsung dari CMS' });
     }
+    /* Tangguhkan/pulihkan SATU bab — WAJIB sebelum cabang novel di
+       bawah: tanpa ini, POST .../chapters/:cid/suspend jatuh ke cabang
+       novel dan MENANGGUHKAN SELURUH NOVEL. Alasan tidak disimpan:
+       tabel chapters live belum punya kolom suspended_reason. */
+    if (path.startsWith('/novels/') && path.includes('/chapters/') && (path.endsWith('/suspend') || path.endsWith('/unsuspend'))) {
+      const parts = path.split('/').filter(Boolean);
+      const chapterId = parts[3];
+      const suspended = path.endsWith('/suspend');
+      const updated = await rest('/api/v1/' + FB_REF + '/tables/chapters?id=eq.' + encodeURIComponent(chapterId), 'PATCH', { status: suspended ? 'suspended' : 'approved' });
+      return updated[0] || updated;
+    }
     if (path.startsWith('/novels/') && (path.endsWith('/suspend') || path.endsWith('/unsuspend'))) {
       const id = path.split('/')[2];
       const suspended = path.endsWith('/suspend');
@@ -478,14 +514,53 @@ async function api(path, options) {
     }
     if (path.startsWith('/novels/') && path.endsWith('/premium')) {
       const id = path.split('/')[2];
+      let contract = null;
+      if (body.premium) {
+        /* Harga bab (dulu DIABAIKAN — novel jadi Premium tapi bab tetap
+           gratis): terapkan harga per bab dari UI. prices =
+           [{chapter_number, coin_price}]; bila kosong, pakai harga
+           seragam: bab 1-5 = 0, bab 6+ = body.price. */
+        const prices = Array.isArray(body.prices) ? body.prices : [];
+        if (prices.length) {
+          const chs = await rows('chapters', 'novel_id=eq.' + encodeURIComponent(id) + '&limit=1000');
+          const byNum = {};
+          chs.forEach((c) => { byNum[c.chapter_number] = c.id; });
+          const ops = [];
+          prices.forEach((p) => {
+            const cid = byNum[p.chapter_number];
+            if (cid && Number.isFinite(Number(p.coin_price))) ops.push({ method: 'update', table: 'chapters', filter: { id: 'eq.' + cid }, data: { coin_price: Number(p.coin_price) } });
+          });
+          if (ops.length) await rest('/api/v1/' + FB_REF + '/batch', 'POST', { operations: ops });
+        } else if (Number.isInteger(Number(body.price)) && Number(body.price) >= 1) {
+          await rest('/api/v1/' + FB_REF + '/tables/chapters?novel_id=eq.' + encodeURIComponent(id) + '&chapter_number=lte.5', 'PATCH', { coin_price: 0 });
+          await rest('/api/v1/' + FB_REF + '/tables/chapters?novel_id=eq.' + encodeURIComponent(id) + '&chapter_number=gte.6', 'PATCH', { coin_price: Number(body.price) });
+        }
+      }
       const patch = { is_premium: !!body.premium };
       const updated = await rest('/api/v1/' + FB_REF + '/tables/novels?id=eq.' + encodeURIComponent(id), 'PATCH', patch);
       if (body.grant_contract) {
         const novelRows = await rows('novels', 'id=eq.' + encodeURIComponent(id) + '&limit=1');
         const novel = novelRows[0] || {};
-        if (novel.author_id) await rest('/api/v1/' + FB_REF + '/tables/contracts', 'POST', { site_slug: slug, author_id: String(novel.author_id), author_name: novel.author_name || '', novel_id: id, novel_title: novel.title || '', status: 'approved', note: 'Kontrak dari jadikan premium' });
+        if (novel.author_id) {
+          /* Jangan duplikat kontrak: cek dulu kontrak novel ini. */
+          const existing = await rows('contracts', 'novel_id=eq.' + encodeURIComponent(id) + '&limit=10');
+          const approved = existing.find((c) => c.status === 'approved');
+          const pending = existing.find((c) => c.status === 'pending');
+          try {
+            if (approved) contract = 'already';
+            else if (pending) {
+              await rest('/api/v1/' + FB_REF + '/tables/contracts?id=eq.' + encodeURIComponent(pending.id), 'PATCH', { status: 'approved' });
+              contract = 'granted';
+            } else {
+              await rest('/api/v1/' + FB_REF + '/tables/contracts', 'POST', { site_slug: slug, author_id: String(novel.author_id), author_name: novel.author_name || '', novel_id: id, novel_title: novel.title || '', status: 'approved', note: 'Kontrak dari jadikan premium' });
+              contract = 'granted';
+            }
+          } catch (e) { contract = 'failed'; }
+        }
       }
-      return updated[0] || updated;
+      const out = updated[0] || updated;
+      if (contract) return Object.assign({}, out, { contract });
+      return out;
     }
     if (path.startsWith('/novels/') && path.endsWith('/chapters/prices')) {
       const id = path.split('/')[2];
@@ -529,6 +604,16 @@ async function api(path, options) {
     }
   }
   if (method === 'DELETE') {
+    /* Hapus SATU bab — cabang ini WAJIB ada sebelum cabang novel di
+       bawah: tanpa ini, DELETE /novels/:id/chapters/:cid jatuh ke
+       cabang novel (id = path.split('/')[2]) dan MENGHAPUS SELURUH
+       NOVEL beserta semua babnya. */
+    if (path.startsWith('/novels/')) {
+      const parts = path.split('/').filter(Boolean);
+      if (parts[2] === 'chapters' && parts.length === 4) {
+        return rest('/api/v1/' + FB_REF + '/tables/chapters?id=eq.' + encodeURIComponent(parts[3]), 'DELETE');
+      }
+    }
     if (path.startsWith('/novels/') || path.startsWith('/authors/')) {
       const table = path.startsWith('/novels/') ? 'novels' : 'authors';
       const id = path.split('/')[2];
@@ -1048,10 +1133,10 @@ function showLoginMsg(msg) {
   if (el) { el.textContent = msg; el.hidden = false; }
 }
 
-/* Login ForgeBase (DOWNGRADE dari Google OAuth — ForgeBase
-   tidak punya Google OAuth). Form email + kata sandi akun
-   ForgeBase (POST /auth/login, fallback /auth/admin/login);
-   token JWT disimpan sebagai sesi. */
+/* Login ForgeBase — HANYA email + kata sandi (tidak ada login
+   Google). Form email + kata sandi akun ForgeBase
+   (POST /auth/login, fallback /auth/admin/login); token JWT
+   disimpan sebagai sesi. */
 async function startForgeBaseLogin() {
   const email = (document.getElementById('fbEmail') || {}).value || '';
   const password = (document.getElementById('fbPassword') || {}).value || '';
@@ -1097,7 +1182,7 @@ async function startForgeBaseLogin() {
 
 /* Tombol login — diikat di sini (bukan inline onclick).
    CATATAN: adapter uji forgebase-test/ sempat kehilangan baris ini
-   saat blok callback Google diganti stub, sehingga tombol login di
+   saat blok login lama diganti, sehingga tombol login di
    salinan uji tidak terikat ke fungsi apa pun; di salinan live ini
    ikatan dipulihkan. */
 $('#btnForgeBaseLogin').addEventListener('click', startForgeBaseLogin);
@@ -3288,5 +3373,5 @@ function showBannerForm(item) {
    ============================================================ */
 window.addEventListener('hashchange', render);
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
-/* Tidak ada callback OAuth di port ForgeBase — langsung masuk. */
+/* Masuk (login email ForgeBase bila belum ada sesi). */
 enterApp();

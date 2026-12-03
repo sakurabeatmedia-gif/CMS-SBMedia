@@ -1,6 +1,5 @@
 /* ForgeBase live import — last 4 CMS tables into cms-sbmedia-live
-   Source: real-backup-2026-12-02/admin/*.json, exported read-only from the
-   CMS Supabase project (lfitqurosymyilkzjnax) with the service_role key:
+   Source: real-backup-2026-12-02/admin/*.json (read-only export from the old backend):
      cms_admins.json   1 row  (dewikarina036@gmail.com)
      cms_banners.json  0 rows (empty table)
      cms_events.json   0 rows (empty table)
@@ -11,7 +10,7 @@
 'use strict';
 const fs = require('fs');
 
-const BASE = 'https://forge.sbmedia.my.id';
+const BASE = 'https://forgebase.sbmedia.my.id';
 const REF = 'cms-sbmedia-live';
 const EMAIL = 'cms-public2@forgebase.local';
 const ADMIN_DIR = '/home/hatch/workspace/cms-sbmedia/real-backup-2026-12-02/admin';
@@ -78,7 +77,7 @@ async function getCount(table) {
   return r.data.count;
 }
 
-/* ---------------- schema (from supabase/migrations/20261201_cms_init.sql
+/* ---------------- schema (from 20261201_cms_init.sql - old backend
    + 20261201_cms_banners_events.sql, adapted to ForgeBase REST)
    - id is server-generated (REST cannot set id): original UUIDs are NOT
      preserved; the source id is not stored anywhere.
