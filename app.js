@@ -3270,7 +3270,8 @@ function showBannerForm(item) {
     '<div class="form-field"><label>Subjudul<textarea name="subtitle" rows="2" placeholder="cth. Juara 1 Rp 5.000.000 + Kontrak Penerbitan SB_Media.">' + escHtml(item ? item.subtitle : '') + '</textarea></label></div>' +
     '<div class="form-field"><label>Gambar banner — unggah langsung dari perangkat<input type="file" id="bannerImgFile" accept="image/jpeg,image/png,image/webp,image/gif"></label>' +
     '<div id="bannerImgPreview" style="margin-top:6px">' + (item && item.image_url ? '<img src="' + escHtml(item.image_url) + '" alt="" style="max-width:100%;max-height:160px;border-radius:8px">' : '') + '</div>' +
-    '<p class="muted" id="bannerImgStatus">Pilih gambar — otomatis diunggah ke situs dan URL-nya terisi sendiri. Maks ~3,5 MB (JPG/PNG/WebP/GIF).</p></div>' +
+    '<p class="muted" id="bannerImgStatus">Pilih gambar — otomatis diunggah ke situs dan URL-nya terisi sendiri. Maks ~3,5 MB (JPG/PNG/WebP/GIF).</p>' +
+    '<progress id="bannerImgProgress" value="0" max="100" style="width:100%;display:none"></progress></div>' +
     '<div class="form-field"><label>atau tempel URL gambar<input name="image_url" id="bannerImgUrl" type="url" value="' + escHtml(item ? item.image_url : '') + '" placeholder="https://…"></label></div>' +
     '<div class="form-grid">' +
     '<div class="form-field"><label>Tombol 1 — teks<input name="btn1_text" value="' + escHtml(item ? item.btn1_text : '') + '" placeholder="cth. Ikut Event →"></label></div>' +
@@ -3288,7 +3289,7 @@ function showBannerForm(item) {
     '<div class="form-field"><label><input name="is_active" type="checkbox"' + ((!item || item.active) ? ' checked' : '') + '> Aktif</label></div>' +
     (isEdit ? '<p class="muted">Jenis (Banner/Event) tidak bisa diubah setelah dibuat — hapus lalu buat baru bila perlu ganti jenis.</p>' : '') +
     '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="cancelBanner">Batal</button>' +
-    '<button type="submit" class="btn">' + (isEdit ? 'Simpan Perubahan' : 'Tambah') + '</button></div></form>');
+    '<button type="submit" class="btn" id="bannerSaveBtn">' + (isEdit ? 'Simpan Perubahan' : 'Tambah') + '</button></div></form>');
   const syncKind = () => {
     const sel = document.querySelector('#bannerKindSelect');
     const k = isEdit ? item.kind : (sel ? sel.value : 'Banner');
@@ -3306,34 +3307,129 @@ function showBannerForm(item) {
   const urlInput = document.querySelector('#bannerImgUrl');
   const statusEl = document.querySelector('#bannerImgStatus');
   const previewEl = document.querySelector('#bannerImgPreview');
-  if (fileInput) fileInput.addEventListener('change', async () => {
+  const progressEl = document.querySelector('#bannerImgProgress');
+  const saveBtn = document.querySelector('#bannerSaveBtn');
+  /* Kunci simpan selama unggahan berjalan — mencegah race: submit yang
+     terkirim sebelum URL baru terisi akan menyimpan URL lama, lalu
+     renderBanners() membaca ulang dari DB sehingga gambar tampak
+     "kembali ke gambar awal". */
+  let bannerUploading = false;
+  let bannerUploadFailed = false;
+  /* URL yang terakhir gagal diunggah — dipakai untuk membedakan "user
+     menempel URL manual sesudah gagal" (boleh simpan) dari "URL masih
+     yang lama" (tolak simpan). */
+  let bannerFailedUrlAt = '';
+  const setUploadLock = (locked) => {
+    bannerUploading = locked;
+    if (saveBtn) saveBtn.disabled = locked;
+    if (fileInput) fileInput.disabled = locked;
+  };
+  const setProgress = (pct) => {
+    if (!progressEl) return;
+    if (pct == null) { progressEl.style.display = 'none'; progressEl.value = 0; return; }
+    progressEl.style.display = '';
+    progressEl.value = pct;
+  };
+  if (urlInput) urlInput.addEventListener('input', () => {
+    /* User menempel/mengetik URL manual sesudah kegagalan unggahan —
+       itu URL yang disengaja, jadi hapus penanda gagal. */
+    if (bannerUploadFailed && urlInput.value !== bannerFailedUrlAt) bannerUploadFailed = false;
+  });
+  if (fileInput) fileInput.addEventListener('change', () => {
     const f = fileInput.files && fileInput.files[0];
     if (!f) return;
     if (f.size > 3500000) {
       if (statusEl) statusEl.textContent = 'Gambar terlalu besar — maks ~3,5 MB.';
       return;
     }
+    /* Pratinjau lokal saja (FileReader TIDAK dipakai untuk unggah —
+       file asli dikirim langsung sebagai multipart). */
     const reader = new FileReader();
-    reader.onload = async () => {
+    reader.onload = () => {
       const dataUrl = String(reader.result || '');
       if (previewEl) previewEl.innerHTML = '<img src="' + escHtml(dataUrl) + '" alt="" style="max-width:100%;max-height:160px;border-radius:8px">';
-      if (statusEl) statusEl.textContent = 'Mengunggah ' + f.name + '…';
-      try {
-        const b64 = (dataUrl.split(',')[1] || '');
-        const r = await api('/uploads', { method: 'POST', body: { filename: f.name, content_type: f.type, data: b64 } });
-        const url = r && r.url;
-        if (!url) throw new Error('Server tidak mengembalikan URL gambar.');
-        if (urlInput) urlInput.value = url;
-        if (statusEl) statusEl.textContent = 'Gambar terunggah — URL terisi otomatis.';
-      } catch (err) {
-        if (statusEl) statusEl.textContent = 'Gagal mengunggah: ' + err.message + ' — coba tempel URL manual di bawah.';
-      }
     };
     reader.readAsDataURL(f);
+    /* Unggah langsung dengan XHR multipart ke Storage — fetch tidak
+       punya event progres unggahan. Header auth SAMA seperti rest():
+       apikey bila diisi + JWT sesi. FormData hanya berisi field `file`
+       (File asli, bukan base64). */
+    const fdUp = new FormData();
+    fdUp.append('file', f, f.name);
+    const xhr = new XMLHttpRequest();
+    setUploadLock(true);
+    bannerUploadFailed = false;
+    setProgress(0);
+    if (statusEl) statusEl.textContent = 'Mengunggah ' + f.name + '… 0%';
+    xhr.open('POST', FB_BASE + '/storage/v1/' + FB_REF + '/buckets/covers/upload', true);
+    if (FB_APIKEY) xhr.setRequestHeader('apikey', FB_APIKEY);
+    const session = getSession();
+    if (session && session.token) xhr.setRequestHeader('Authorization', 'Bearer ' + session.token);
+    xhr.upload.onprogress = (ev) => {
+      if (!ev.lengthComputable) return;
+      const pct = Math.round((ev.loaded / ev.total) * 100);
+      setProgress(pct);
+      if (statusEl) statusEl.textContent = 'Mengunggah ' + f.name + '… ' + pct + '%';
+    };
+    xhr.onload = () => {
+      setUploadLock(false);
+      setProgress(null);
+      let up = null;
+      try { up = JSON.parse(xhr.responseText || '{}'); } catch (e) { up = null; }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        bannerUploadFailed = true;
+        bannerFailedUrlAt = urlInput ? urlInput.value : '';
+        if (statusEl) statusEl.textContent = 'Gagal mengunggah: ' + ((up && up.error) || ('HTTP ' + xhr.status)) + ' — coba tempel URL manual di bawah.';
+        return;
+      }
+      /* Respons Storage: { path, url, size, mime } — url RELATIF tanpa
+         host, path = nama akhir sesudah rename duplikat (file-2.png…).
+         Jangan konstruksi manual `prefix + filename`: prefix
+         'banners/' tidak ada di Storage. */
+      const relUrl = up && up.url ? String(up.url) : '';
+      const storedPath = up && up.path ? String(up.path) : '';
+      const absUrl = relUrl
+        ? (relUrl.indexOf('http') === 0 ? relUrl : FB_BASE + (relUrl.charAt(0) === '/' ? relUrl : '/' + relUrl))
+        : '';
+      if (!absUrl) {
+        bannerUploadFailed = true;
+        bannerFailedUrlAt = urlInput ? urlInput.value : '';
+        if (statusEl) statusEl.textContent = 'Gagal mengunggah: server tidak mengembalikan URL gambar — coba tempel URL manual di bawah.';
+        return;
+      }
+      bannerUploadFailed = false;
+      if (urlInput) urlInput.value = absUrl;
+      if (statusEl) {
+        const renamed = storedPath && storedPath !== f.name;
+        statusEl.textContent = renamed
+          ? 'Gambar terunggah — disimpan sebagai ' + storedPath + ' (nama sudah ada), URL terisi otomatis.'
+          : 'Gambar terunggah — URL terisi otomatis.';
+      }
+    };
+    xhr.onerror = () => {
+      setUploadLock(false);
+      setProgress(null);
+      bannerUploadFailed = true;
+      bannerFailedUrlAt = urlInput ? urlInput.value : '';
+      if (statusEl) statusEl.textContent = 'Gagal mengunggah: jaringan/server tidak merespons — coba tempel URL manual di bawah.';
+    };
+    xhr.send(fdUp);
   });
   $('#cancelBanner').addEventListener('click', closeModal);
   $('#bannerForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    /* Jangan simpan selagi unggahan gambar masih berjalan — URL baru
+       belum terisi, submit akan menyimpan URL lama. */
+    if (bannerUploading) {
+      toast('Tunggu unggahan gambar selesai…', true);
+      return;
+    }
+    /* Unggahan terakhir gagal dan URL tidak diubah manual sesudahnya —
+       jangan biarkan toast sukses menutupi kegagalan upload. */
+    if (bannerUploadFailed) {
+      toast('Unggahan gambar gagal — tempel URL gambar manual atau pilih ulang gambar sebelum menyimpan.', true);
+      return;
+    }
     const fd = new FormData(e.target);
     const kind = isEdit ? item.kind : fd.get('kind');
     const body = {
